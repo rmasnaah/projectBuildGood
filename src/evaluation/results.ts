@@ -1,3 +1,5 @@
+import { MOVEMENT_RULE } from "./movement";
+
 export type ExpectedBehavior = "unlabeled" | "normal" | "gesture" | "unknown";
 export type EvaluationSplit = "tuning" | "held-out";
 export type Sample = { time: number; tracked: boolean; displacement: number | null; candidate: boolean };
@@ -25,7 +27,7 @@ export type TestClip = {
   result?: ClipResult;
 };
 
-export const EVALUATION_RULE = "pose-displacement-0.07-cooldown90s-sampled15fps-v1";
+export const EVALUATION_RULE = `${MOVEMENT_RULE}-sampled15fps`;
 export const SAMPLE_FPS = 15;
 
 export function validateWindow(clip: TestClip): string | null {
@@ -42,6 +44,8 @@ export type Outcome = "unlabeled" | "not-run" | "unknown" | "flagged-gesture" | 
 export function outcome(clip: TestClip): Outcome {
   if (!clip.result) return "not-run";
   if (clip.expected === "unlabeled") return "unlabeled";
+  // Keep historical runs for export/review, but never mix detectors in metrics.
+  if (clip.result.rule !== EVALUATION_RULE) return "unknown";
   // Poor tracking must never be counted as a successful normal/non-event result.
   if (clip.expected === "unknown" || clip.result.coverage < 0.8 || validateWindow(clip)) return "unknown";
   if (clip.expected === "normal") return clip.result.candidateTimes.length ? "false-flag" : "no-flag";

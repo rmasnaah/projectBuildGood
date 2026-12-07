@@ -4,7 +4,7 @@ import {
 } from "lucide-react";
 import { useEvaluation } from "./useEvaluation";
 import {
-  actionDelay, outcome, summarize, validateWindow,
+  actionDelay, EVALUATION_RULE, outcome, summarize, validateWindow,
   type EvaluationSplit, type ExpectedBehavior, type TestClip,
 } from "./results";
 import "./evaluation.css";
@@ -145,11 +145,11 @@ export default function EvaluationPage() {
         <div>
           <div className="eyebrow">WHAT THIS TEST MEASURES</div>
           <h2 id="evaluation-rule-title">A movement threshold, not an action classifier.</h2>
-          <p>The current rule tracks shoulders, elbows, wrists, and hips. If their average frame-to-frame displacement is greater than 0.07 in normalized image coordinates, it may create a candidate, with a 90-second cooldown. Kicks are not specifically recognized, and a candidate does not tell you what happened or why.</p>
+          <p>The current v2 rule tracks shoulders, elbows, wrists, and hips. If their average speed exceeds 1.05 normalized image-coordinate units per second, it may create a candidate, with a 90-second cooldown. Speed uses elapsed video time; duplicate frames are skipped, and tracking loss or gaps over 250 ms reset the comparison. Kicks are not specifically recognized, and a candidate does not tell you what happened or why.</p>
         </div>
         <div className="evaluation-rule-stats" aria-label="Evaluation rule parameters">
           <div className="evaluation-rule-stat"><b>8 points</b><span>Shoulders · elbows · wrists · hips</span></div>
-          <div className="evaluation-rule-stat"><b>&gt; 0.07</b><span>Average displacement threshold</span></div>
+          <div className="evaluation-rule-stat"><b>&gt; 1.05 /s</b><span>Average image-coordinate speed</span></div>
           <div className="evaluation-rule-stat"><b>90 sec</b><span>Cooldown; resets for each clip</span></div>
           <div className="evaluation-rule-stat"><b>15 fps</b><span>Fixed offline sample cadence</span></div>
         </div>
@@ -157,7 +157,7 @@ export default function EvaluationPage() {
 
       <div className="evaluation-safety" role="note">
         <ShieldCheck size={16} aria-hidden="true" />
-        <div><strong>Private evaluation, with important limits.</strong> No video upload, SMS, or live event is created here. The first model load downloads model and WASM files, but sends no video frames. Offline 15 fps sampling differs from live browser frame cadence, so this does <strong>not</strong> establish live alarm accuracy. Coverage is the fraction of sampled frames where all eight points have visibility ≥ 0.5; below 80% is marked unknown. Coverage is diagnostic only and does not gate live flags. Use staged recordings only; each video must be no longer than 3 minutes and at most 150 MB.</div>
+        <div><strong>Private evaluation, with important limits.</strong> No video upload, SMS, or live event is created here. The first model load downloads model and WASM files, but sends no video frames. Offline 15 fps sampling and live video share the speed rule, but brief motion, pose noise, decoding, and dropped frames can still differ. This does <strong>not</strong> establish live alarm accuracy. Coverage is the fraction of sampled frames where all eight points have visibility ≥ 0.5; below 80% is marked unknown. Coverage is diagnostic only and does not gate live flags. Older rule results are retained but excluded from current metrics; rerun them to compare. Use staged recordings only; each video must be no longer than 3 minutes and at most 150 MB.</div>
       </div>
 
       {storageError && <div className="notice error" role="alert"><strong>Local storage issue.</strong> {storageError}</div>}
@@ -256,6 +256,7 @@ export default function EvaluationPage() {
                     <h4>Run diagnostics</h4>
                     {result ? (
                       <>
+                        <p className="evaluation-candidate-note">Rule: {result.rule}{result.rule !== EVALUATION_RULE ? " · Outdated: rerun this clip. Excluded from current-rule metrics." : ""}</p>
                         <div className="evaluation-diagnostic-grid">
                           <div className="evaluation-diagnostic-item"><span>Tracking coverage</span><b>{(result.coverage * 100).toFixed(1)}%{result.coverage < 0.8 ? " · low" : ""}</b></div>
                           <div className="evaluation-diagnostic-item"><span>Analyzed duration</span><b>{formatDuration(result.duration)}</b></div>

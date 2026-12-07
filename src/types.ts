@@ -11,6 +11,7 @@ export type SecurityEvent = {
   approvedAt?: string;
   clipKey?: string;
   movementScore?: number;
+  detectorRule?: string;
 };
 
 export type CameraStatus = "idle" | "starting" | "monitoring" | "error";

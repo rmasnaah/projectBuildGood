@@ -10,7 +10,7 @@ import {
 import { useAuthState, useReviewedAlert, useSmsSetup } from "./api";
 import type { SecurityEvent, CameraStatus } from "./types";
 import EvaluationPage from "./evaluation/EvaluationPage";
-import { averageDisplacement, canFlag, jointPositions, movementScore as scoreMovement } from "./evaluation/movement";
+import { createMovementDetector, jointPositions, MOVEMENT_RULE } from "./evaluation/movement";
 
 const STORAGE_KEY = "ai-guard.events.v1";
 const DB_NAME = "ai-guard-local-clips";
@@ -93,8 +93,7 @@ export default function App() {
   const streamRef = useRef<MediaStream | null>(null);
   const landmarkerRef = useRef<PoseLandmarker | null>(null);
   const rafRef = useRef<number>(0);
-  const lastPoseRef = useRef<number[][] | null>(null);
-  const lastCandidateRef = useRef(0);
+  const videoFrameRef = useRef<number | null>(null);
   const clipChunksRef = useRef<Blob[]>([]);
   const recorderRef = useRef<MediaRecorder | null>(null);
   const recorderTimerRef = useRef<number | null>(null);
@@ -118,7 +117,7 @@ export default function App() {
     setEvents(next);
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch { setToast("Local storage is unavailable; event changes could not be saved."); }
   }, []);
-  const addEvent = useCallback((input: Pick<SecurityEvent, "kind" | "title" | "detail" | "movementScore">, clip?: Blob) => {
+  const addEvent = useCallback((input: Pick<SecurityEvent, "kind" | "title" | "detail" | "movementScore" | "detectorRule">, clip?: Blob) => {
     const id = crypto.randomUUID();
     const event: SecurityEvent = { ...input, id, createdAt: new Date().toISOString(), status: "pending" };
     if (clip) memoryClipsRef.current.set(id, clip);
@@ -149,6 +148,8 @@ export default function App() {
 
   const stopCamera = useCallback(() => {
     cancelAnimationFrame(rafRef.current);
+    if (videoFrameRef.current !== null) videoRef.current?.cancelVideoFrameCallback(videoFrameRef.current);
+    videoFrameRef.current = null;
     landmarkerRef.current?.close();
     landmarkerRef.current = null;
     const activeStream = streamRef.current;
@@ -163,7 +164,6 @@ export default function App() {
     setCameraStatus("idle");
     setMovementScore(null);
     setShowRawView(false);
-    lastPoseRef.current = null;
     const canvas = canvasRef.current;
     if (canvas) canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
   }, []);
@@ -229,15 +229,26 @@ export default function App() {
         });
       }
       landmarkerRef.current = landmarker;
-      lastPoseRef.current = null;
+      const detector = createMovementDetector();
+      let lastVideoTime = -Infinity;
       setCameraStatus("monitoring");
       startRecorderRef.current(stream);
-      const render = () => {
+      const scheduleFrame = () => {
+        if (typeof video.requestVideoFrameCallback === "function") {
+          videoFrameRef.current = video.requestVideoFrameCallback((_now, metadata) => render(metadata.mediaTime * 1000));
+        } else {
+          // Older browsers only expose approximate playback time, not presented-frame time.
+          rafRef.current = requestAnimationFrame(() => render(video.currentTime * 1000));
+        }
+      };
+      const render = (timeMs: number) => {
         const canvas = canvasRef.current;
         const ctx = canvas?.getContext("2d");
         if (!canvas || !ctx || !videoRef.current || !landmarkerRef.current) return;
         const videoEl = videoRef.current;
-        if (videoEl.readyState >= 2) {
+        // Prefer actual presented-frame media timestamps over animation cadence.
+        if (videoEl.readyState >= 2 && timeMs !== lastVideoTime) {
+          lastVideoTime = timeMs;
           if (canvas.width !== videoEl.videoWidth) { canvas.width = videoEl.videoWidth; canvas.height = videoEl.videoHeight; }
           ctx.clearRect(0, 0, canvas.width, canvas.height);
           try {
@@ -258,27 +269,26 @@ export default function App() {
                 ctx.beginPath(); ctx.arc(point.x * canvas.width, point.y * canvas.height, Math.max(2, canvas.width * .006), 0, Math.PI * 2); ctx.fill();
               }
               const active = jointPositions(landmarks);
-              let score = 0;
-              if (active && lastPoseRef.current) {
-                const movement = averageDisplacement(active, lastPoseRef.current);
-                score = scoreMovement(movement);
+              const reading = detector.update(active, timeMs);
+              if (reading) {
                 if (Date.now() - lastScoreUpdateRef.current >= 250) {
                   lastScoreUpdateRef.current = Date.now();
-                  setMovementScore(score);
+                  setMovementScore(reading.score);
                 }
-                if (canFlag(movement, Date.now(), lastCandidateRef.current)) {
-                  lastCandidateRef.current = Date.now();
+                if (reading.candidate) {
                   const clip = clipChunksRef.current.at(-1);
-                  addEvent({ kind: "possible-activity", title: "Possible activity", detail: "Pose movement crossed an experimental threshold. This does not identify forced entry, objects, people, cause, or intent.", movementScore: score }, clip);
+                  addEvent({ kind: "possible-activity", title: "Possible activity", detail: "Pose speed crossed an experimental threshold. This does not identify forced entry, objects, people, cause, or intent.", movementScore: reading.score, detectorRule: MOVEMENT_RULE }, clip);
                 }
-              }
-              lastPoseRef.current = active;
-            } else { lastPoseRef.current = null; setMovementScore(null); }
-          } catch { /* Skip a frame when inference is busy; do not interrupt camera flow. */ }
+              } else setMovementScore(null);
+            } else { detector.update(null, timeMs); setMovementScore(null); }
+          } catch {
+            detector.update(null, timeMs);
+            setMovementScore(null);
+          }
         }
-        rafRef.current = requestAnimationFrame(render);
+        scheduleFrame();
       };
-      rafRef.current = requestAnimationFrame(render);
+      scheduleFrame();
     } catch (error) {
       const activeStream = streamRef.current;
       streamRef.current = null;
@@ -298,6 +308,8 @@ export default function App() {
 
   useEffect(() => () => {
     cancelAnimationFrame(rafRef.current);
+    if (videoFrameRef.current !== null) videoRef.current?.cancelVideoFrameCallback(videoFrameRef.current);
+    videoFrameRef.current = null;
     const activeStream = streamRef.current;
     streamRef.current = null;
     if (recorderTimerRef.current !== null) window.clearTimeout(recorderTimerRef.current);

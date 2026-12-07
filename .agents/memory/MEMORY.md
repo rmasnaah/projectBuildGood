@@ -1,1 +1,2 @@
 - [AI Guard privacy and alerts](ai-guard-guardrails.md) — keep camera analysis local, and require owner review before storing clips or sending SMS.
+- [Movement calibration reference](movement-calibration.md) — preserve the offline baseline when normalizing time; cadence agreement is not camera-accuracy evidence.

@@ -23,14 +23,14 @@ test("displacement averages normalized Euclidean changes and preserves score", (
   const previous = Array.from({ length: 8 }, () => [0, 0]);
   const current = Array.from({ length: 8 }, () => [0.06, 0.08]);
   assert.ok(Math.abs(averageDisplacement(current, previous) - 0.1) < 1e-10);
-  assert.equal(movementScore(1), 0.97);
+  assert.equal(movementScore(15), 0.97);
   assert.equal(movementScore(0), 0);
 });
 test("strict threshold and strict 90 second cooldown are preserved", () => {
-  assert.equal(canFlag(0.07, 100_000, 0), false);
-  assert.equal(canFlag(0.071, 90_000, 0), false);
-  assert.equal(canFlag(0.071, 90_001, 0), true);
-  assert.equal(canFlag(0.071, 100, -Infinity), true);
+  assert.equal(canFlag(1.05, 100_000, 0), false);
+  assert.equal(canFlag(1.051, 90_000, 0), false);
+  assert.equal(canFlag(1.051, 90_001, 0), true);
+  assert.equal(canFlag(1.051, 100, -Infinity), true);
 });
 test("gesture counts only candidates inside annotated interval", () => {
   const clip = fixture();
@@ -79,4 +79,18 @@ test("summaries separate held-out from tuning and exclude unknown hours", () => 
 });
 test("empty denominators are unavailable, never fabricated zero rates", () => {
   assert.equal(summarize([], "held-out").falseCandidatesPerHour, null);
+});
+test("historical and unversioned results stay available but cannot contaminate current metrics", () => {
+  for (const rule of ["pose-displacement-0.07-cooldown90s-sampled15fps-v1", "", "future-rule"]) {
+    const clip = fixture({ expected: "normal" });
+    clip.result!.rule = rule;
+    assert.equal(outcome(clip), "unknown");
+    const summary = summarize([clip, fixture({ expected: "normal" })], "held-out");
+    assert.equal(summary.unknown, 1);
+    assert.equal(summary.normalSeconds, 10);
+    assert.equal(summary.falseFlagClips, 1);
+    assert.deepEqual(clip.result!.candidateTimes, [3]);
+    clip.expected = "gesture";
+    assert.equal(actionDelay(clip), null);
+  }
 });

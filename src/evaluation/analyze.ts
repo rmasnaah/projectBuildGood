@@ -1,5 +1,5 @@
 import { FilesetResolver, PoseLandmarker } from "@mediapipe/tasks-vision";
-import { averageDisplacement, canFlag, jointPositions, MOVEMENT_JOINTS, MOVEMENT_THRESHOLD, type JointPositions } from "./movement";
+import { createMovementDetector, jointPositions, MOVEMENT_JOINTS } from "./movement";
 import { EVALUATION_RULE, SAMPLE_FPS, type ClipResult } from "./results";
 
 function abortError() { return new DOMException("Evaluation cancelled.", "AbortError"); }
@@ -55,8 +55,7 @@ export async function analyzeClip(
       numPoses: 1,
     });
     if (signal.aborted) throw abortError();
-    let previous: JointPositions | null = null;
-    let lastFlag = -Infinity;
+    const detector = createMovementDetector();
     let trackedSamples = 0;
     let thresholdCrossings = 0;
     const candidateTimes: number[] = [];
@@ -76,15 +75,9 @@ export async function analyzeClip(
         landmarks[i] && (landmarks[i].visibility ?? 0) >= 0.5);
       if (visible) trackedSamples++;
       const active = landmarks ? jointPositions(landmarks) : null;
-      if (active && previous) {
-        const displacement = averageDisplacement(active, previous);
-        if (displacement > MOVEMENT_THRESHOLD) thresholdCrossings++;
-        if (canFlag(displacement, time * 1000, lastFlag)) {
-          lastFlag = time * 1000;
-          candidateTimes.push(time);
-        }
-      }
-      previous = active;
+      const reading = detector.update(active, time * 1000);
+      if (reading?.crossed) thresholdCrossings++;
+      if (reading?.candidate) candidateTimes.push(time);
       onProgress((index + 1) / totalSamples);
       // Give cancellation and UI updates a turn even on short fast clips.
       await new Promise((resolve) => setTimeout(resolve, 0));

@@ -88,7 +88,7 @@ export function useEvaluation() {
   const exportResults = useCallback(() => {
     const blob = new Blob([JSON.stringify({
       exportedAt: new Date().toISOString(), rule: EVALUATION_RULE,
-      limitations: "15 fps offline sampling; not live alarm validation. Unknown if tracked coverage is below 80%. Videos are excluded.",
+      limitations: "Timestamp-normalized image-coordinate speed; offline 15 fps sampling is not live alarm validation. Brief motion, pose noise, decoding, and dropped frames can differ. Comparisons reset after tracking loss or gaps over 250 ms. Unknown if tracked coverage is below 80% or the result rule differs from the current rule; historical per-clip rule IDs are retained. Videos are excluded.",
       clips,
     }, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
