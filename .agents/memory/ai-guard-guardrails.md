@@ -9,6 +9,7 @@ description: Product constraints for local camera processing, event review, and 
 - Save an event clip only after the owner approves that event. Keep unapproved clips temporary and local.
 - The owner requires automatic SMS after two distinct flagged movement bursts within 30 seconds, with no per-alert approval. The accepted proposal requires quiet separation, a five-minute repeat limit, and one-time arming. Do not automatically contact emergency services.
 - Repeated instances of the same action count toward the two flags: the owner's example is kicking the door for two seconds, then kicking again one second later. Do not require different action types. Keep two flags for now; consider three or four only after gathering patterns from real break-in footage.
+- The owner selected Twilio instead of OneSignal for SMS.
 - Pose movement is not proof of forced entry, a weapon, an accelerant, damage, identity, or intent. Experimental signals must be labeled as possible activity until validated on the actual camera setup.
 
 **Why:** The owner prioritized accurate security monitoring and limited video exposure, but explicitly replaced manual SMS approval after testing and receiving no text.
