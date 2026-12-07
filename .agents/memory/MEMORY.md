@@ -1,3 +1,4 @@
 - [AI Guard privacy and alerts](ai-guard-guardrails.md) — local video, owner-approved clips, and automatic SMS for two distinct bursts within 30 seconds after arming.
 - [Movement calibration reference](movement-calibration.md) — preserve the offline baseline when normalizing time; cadence agreement is not camera-accuracy evidence.
 - [Preview access checks](preview-access-checks.md) — verify the public app URL too; a working local screenshot does not prove external routing works.
+- [Synthetic video test limits](synthetic-video-testing.md) — generated patterns can produce spurious poses; browser fixtures verify workflows, not detector accuracy.

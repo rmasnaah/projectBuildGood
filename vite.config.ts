@@ -8,5 +8,7 @@ export default defineConfig({
     port: 5000,
     strictPort: true,
     allowedHosts: true,
+    // Browser reports contain HTML; writing them must not reload an active run.
+    watch: { ignored: ["**/generated-artifacts/**"] },
   },
 });
