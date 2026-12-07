@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
+import type { AutoReceipt, AutoStatus, BurstPair } from "./alerts/policy";
 
 export type AuthStatus = {
   authenticated: boolean;
@@ -32,6 +33,14 @@ async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
   if (!response.ok) throw new Error(body.error || `Request failed (${response.status}).`);
   return body;
 }
+
+export const autoAlertApi = {
+  status: () => apiRequest<AutoStatus>("/api/onesignal/sms/auto/status"),
+  arm: (input: SmsSetupInput) => apiRequest<AutoStatus>("/api/onesignal/sms/auto/arm", { method: "POST", body: JSON.stringify(input), signal: AbortSignal.timeout(20_000) }),
+  disarm: () => apiRequest<AutoStatus>("/api/onesignal/sms/auto/disarm", { method: "POST" }),
+  trigger: (input: { incidentId: string; bursts: BurstPair }) =>
+    apiRequest<AutoReceipt>("/api/onesignal/sms/auto/trigger", { method: "POST", body: JSON.stringify(input), signal: AbortSignal.timeout(20_000) }),
+};
 
 export function useAuthState() {
   const [status, setStatus] = useState<AuthStatus | null>(null);

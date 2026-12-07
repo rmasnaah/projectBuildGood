@@ -1,3 +1,3 @@
-- [AI Guard privacy and alerts](ai-guard-guardrails.md) — keep camera analysis local, and require owner review before storing clips or sending SMS.
+- [AI Guard privacy and alerts](ai-guard-guardrails.md) — local video, owner-approved clips, and automatic SMS for two distinct bursts within 30 seconds after arming.
 - [Movement calibration reference](movement-calibration.md) — preserve the offline baseline when normalizing time; cadence agreement is not camera-accuracy evidence.
 - [Preview access checks](preview-access-checks.md) — verify the public app URL too; a working local screenshot does not prove external routing works.

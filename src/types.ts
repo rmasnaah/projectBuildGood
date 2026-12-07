@@ -12,6 +12,12 @@ export type SecurityEvent = {
   clipKey?: string;
   movementScore?: number;
   detectorRule?: string;
+  burstId?: string;
+  burstOrdinal?: 1 | 2;
+  speed?: number;
+  smsStatus?: "queued" | "failed" | "unknown" | "suppressed";
+  smsError?: string;
+  smsMessageId?: string;
 };
 
 export type CameraStatus = "idle" | "starting" | "monitoring" | "error";

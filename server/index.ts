@@ -7,6 +7,7 @@ import express, { type NextFunction, type Request, type Response as ExpressRespo
 import { rateLimit } from "express-rate-limit";
 import { ReplitConnectors } from "@replit/connectors-sdk";
 import { createServer as createViteServer } from "vite";
+import { createAutoAlertService, validatePair } from "./auto-alerts";
 
 const app = express();
 const port = Number(process.env.PORT) || 5000;
@@ -58,6 +59,7 @@ const smsLimiter = rateLimit({
 type SessionRequest = Request & {
   session?: {
     owner?: boolean;
+    autoAlert?: { appId: string; externalId: string; recipient: string };
   } | null;
 };
 
@@ -106,6 +108,10 @@ async function callOneSignal(pathname: string, init: OneSignalOptions): Promise<
   return { response, body };
 }
 
+const automaticAlerts = createAutoAlertService(
+  path.resolve(rootDir, "../.local/state/automatic-sms.json"), callOneSignal,
+);
+
 app.get("/api/auth/status", (req, res) => {
   res.json({
     authenticated: isOwner(req),
@@ -141,6 +147,60 @@ app.post("/api/auth/login", loginLimiter, (req, res) => {
 app.post("/api/auth/logout", requireOwner, (req, res) => {
   (req as SessionRequest).session = null;
   res.json({ authenticated: false });
+});
+
+app.get("/api/onesignal/sms/auto/status", requireOwner, async (req, res) => {
+  const config = (req as SessionRequest).session?.autoAlert;
+  if (!config) { res.json({ armed: false, nextAllowedAt: 0 }); return; }
+  try {
+    res.json({ armed: true, recipient: config.recipient, ...await automaticAlerts.status(config.appId, config.externalId) });
+  } catch {
+    res.status(503).json({ error: "Cannot read the automatic SMS safety ledger. Alerts cannot send until storage is available." });
+  }
+});
+
+app.post("/api/onesignal/sms/auto/arm", requireOwner, smsLimiter, async (req, res) => {
+  const { appId, externalId, phone, consent } = req.body ?? {};
+  if (!validAppId(appId) || !safeString(externalId, 80) || !/^\+[1-9]\d{7,14}$/.test(phone ?? "") || consent !== true) {
+    res.status(400).json({ error: "Save your SMS subscription and consent to automatic messages before arming." }); return;
+  }
+  try {
+    const { response, body } = await callOneSignal(`/apps/${appId}/users/by/external_id/${encodeURIComponent(externalId)}`, { method: "GET" });
+    if (!response.ok) {
+      res.status(502).json({ error: publicConnectorError(response.status, body) }); return;
+    }
+    const subscriptions = (body as { subscriptions?: { type?: string; token?: string; enabled?: boolean }[] } | null)?.subscriptions;
+    if (!Array.isArray(subscriptions) || !subscriptions.some((item) =>
+      item.type === "SMS" && item.token === phone && item.enabled === true)) {
+      res.status(409).json({ error: "No enabled SMS subscription matches this number. Save the SMS subscription first and verify SMS is enabled in OneSignal." }); return;
+    }
+    const safety = await automaticAlerts.status(appId, externalId);
+    const config = { appId, externalId, recipient: `•••• ${phone.slice(-4)}` };
+    (req as SessionRequest).session!.autoAlert = config;
+    res.json({ armed: true, recipient: config.recipient, ...safety });
+  } catch {
+    res.status(503).json({ error: "Could not verify SMS readiness or safety storage. Automatic SMS was not armed." });
+  }
+});
+
+app.post("/api/onesignal/sms/auto/disarm", requireOwner, (req, res) => {
+  delete (req as SessionRequest).session!.autoAlert;
+  res.json({ armed: false, nextAllowedAt: 0 });
+});
+
+app.post("/api/onesignal/sms/auto/trigger", requireOwner, smsLimiter, async (req, res) => {
+  const config = (req as SessionRequest).session?.autoAlert;
+  if (!config) { res.status(409).json({ error: "Automatic SMS is not armed. Arm it in the monitor or Settings." }); return; }
+  const { incidentId, bursts } = req.body ?? {};
+  if (typeof incidentId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(incidentId) ||
+    !validatePair(bursts, Date.now())) {
+    res.status(400).json({ error: "Expected two distinct recent movement bursts, separated by at least one second and no more than 30 seconds." }); return;
+  }
+  try {
+    res.json(await automaticAlerts.trigger(config.appId, config.externalId, incidentId, bursts));
+  } catch {
+    res.status(503).json({ error: "Automatic SMS safety storage failed. Provider outcome may be unknown; do not assume delivery or retry with a new incident." });
+  }
 });
 
 app.post("/api/onesignal/sms/subscribe", requireOwner, async (req, res) => {
