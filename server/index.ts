@@ -1,4 +1,5 @@
 import crypto from "node:crypto";
+import { createServer } from "node:http";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import cookieSession from "cookie-session";
@@ -218,19 +219,25 @@ app.use("/api", (_req, res) => {
 });
 
 async function start(): Promise<void> {
+  const httpServer = createServer(app);
   if (isProduction) {
     app.use(express.static(path.resolve(rootDir, "../dist")));
     app.get(/.*/, (_req, res) => res.sendFile(path.resolve(rootDir, "../dist/index.html")));
   } else {
     const vite = await createViteServer({
       configFile: path.resolve(rootDir, "../vite.config.ts"),
-      server: { middlewareMode: true },
+      // Share the application listener instead of opening Vite's separate
+      // WebSocket port, which can be mistaken for the public web service.
+      server: {
+        middlewareMode: true,
+        ws: { server: httpServer },
+      },
       appType: "spa",
     });
     app.use(vite.middlewares);
   }
 
-  app.listen(port, "0.0.0.0", () => {
+  httpServer.listen(port, "0.0.0.0", () => {
     console.log(`AI Guard listening on port ${port}`);
   });
 }
