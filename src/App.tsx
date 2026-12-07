@@ -9,11 +9,13 @@ import {
 } from "lucide-react";
 import { useAuthState, useReviewedAlert, useSmsSetup } from "./api";
 import type { SecurityEvent, CameraStatus } from "./types";
+import EvaluationPage from "./evaluation/EvaluationPage";
+import { averageDisplacement, canFlag, jointPositions, movementScore as scoreMovement } from "./evaluation/movement";
 
 const STORAGE_KEY = "ai-guard.events.v1";
 const DB_NAME = "ai-guard-local-clips";
 const DB_STORE = "approved-clips";
-type Route = "/" | "/events" | "/summary" | "/settings";
+type Route = "/" | "/events" | "/summary" | "/settings" | "/evaluation";
 type ClipRecord = { blob: Blob; createdAt: string };
 type SmsSettings = { appId: string; externalId: string; phone: string };
 
@@ -139,6 +141,7 @@ export default function App() {
     if (toast) { const timer = window.setTimeout(() => setToast(""), 3200); return () => clearTimeout(timer); }
   }, [toast]);
   const navigate = (to: Route) => {
+    if (route === "/" && to !== "/" && cameraStatus !== "idle") stopCamera();
     history.pushState({}, "", to);
     setRoute(to);
     window.scrollTo(0, 0);
@@ -164,6 +167,10 @@ export default function App() {
     const canvas = canvasRef.current;
     if (canvas) canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
   }, []);
+
+  useEffect(() => {
+    if (auth.status && !auth.status.authenticated) stopCamera();
+  }, [auth.status?.authenticated, stopCamera]);
 
   startRecorderRef.current = (activeStream) => {
     if (streamRef.current !== activeStream || !("MediaRecorder" in window)) return;
@@ -250,16 +257,16 @@ export default function App() {
                 if (point.visibility !== undefined && point.visibility < .35) continue;
                 ctx.beginPath(); ctx.arc(point.x * canvas.width, point.y * canvas.height, Math.max(2, canvas.width * .006), 0, Math.PI * 2); ctx.fill();
               }
-              const active = [11,12,13,14,15,16,23,24].map((index) => [landmarks[index].x, landmarks[index].y]);
+              const active = jointPositions(landmarks);
               let score = 0;
-              if (lastPoseRef.current) {
-                const movement = active.reduce((sum, point, index) => sum + Math.hypot(point[0] - lastPoseRef.current![index][0], point[1] - lastPoseRef.current![index][1]), 0) / active.length;
-                score = Math.min(0.97, movement * 5.2);
+              if (active && lastPoseRef.current) {
+                const movement = averageDisplacement(active, lastPoseRef.current);
+                score = scoreMovement(movement);
                 if (Date.now() - lastScoreUpdateRef.current >= 250) {
                   lastScoreUpdateRef.current = Date.now();
                   setMovementScore(score);
                 }
-                if (movement > .07 && Date.now() - lastCandidateRef.current > 90000) {
+                if (canFlag(movement, Date.now(), lastCandidateRef.current)) {
                   lastCandidateRef.current = Date.now();
                   const clip = clipChunksRef.current.at(-1);
                   addEvent({ kind: "possible-activity", title: "Possible activity", detail: "Pose movement crossed an experimental threshold. This does not identify forced entry, objects, people, cause, or intent.", movementScore: score }, clip);
@@ -385,7 +392,8 @@ export default function App() {
 
   const nav: { path: Route; label: string; icon: React.ReactNode }[] = [
     { path: "/", label: "Monitor", icon: <Monitor/> }, { path: "/events", label: "Events", icon: <Activity/> },
-    { path: "/summary", label: "Daily digest", icon: <FileText/> }, { path: "/settings", label: "Settings", icon: <MoreHorizontal/> },
+    { path: "/summary", label: "Daily digest", icon: <FileText/> }, { path: "/evaluation", label: "Evaluation", icon: <Activity/> },
+    { path: "/settings", label: "Settings", icon: <MoreHorizontal/> },
   ];
   const visibleEvents = events.filter((event) => filter === "all" || event.status === filter).sort((a,b) => b.createdAt.localeCompare(a.createdAt));
   return <div className="app-shell">
@@ -454,6 +462,7 @@ export default function App() {
         <div className="disclaimer"><strong>This digest is a log, not a security conclusion.</strong> A possible-activity candidate may be a false positive. No alerts are automatically sent from this page.</div>
       </section>}
 
+      {route === "/evaluation" && <EvaluationPage />}
       {route === "/settings" && <section className="page">
         <div className="page-heading"><div><div className="eyebrow">OWNER CONTROL</div><h1>Settings</h1><p className="lede">Privacy, camera access, and optional reviewed SMS alerts.</p></div>{auth.status?.authenticated && <button className="btn btn-quiet" onClick={()=>void auth.logout().then(()=>auth.refresh())}><LogOut/> Sign out</button>}</div>
         <div className="settings-grid">

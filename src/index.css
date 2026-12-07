@@ -214,7 +214,7 @@ h1 { margin-bottom:7px;font-size:clamp(29px,3vw,42px);line-height:1.1;letter-spa
  .app-shell {display:block;}
  .sidebar {position:fixed;z-index:15;top:auto;bottom:0;left:0;right:0;width:100%;height:auto;padding:7px 10px calc(7px + env(safe-area-inset-bottom));display:block;border-top:1px solid #35554d;}
  .brand,.nav-label,.sidebar-bottom {display:none;}
- .nav-list {display:grid;grid-template-columns:repeat(4,1fr);gap:2px;}
+ .nav-list {display:grid;grid-template-columns:repeat(5,1fr);gap:2px;}
  .nav-link {justify-content:center;flex-direction:column;gap:4px;padding:7px 3px;font-size:9px;border-radius:7px;}
  .nav-link svg {width:17px;height:17px;}
  .nav-link.active {box-shadow:inset 0 2px var(--lime);}
