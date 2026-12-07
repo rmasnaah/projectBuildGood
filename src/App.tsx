@@ -1,0 +1,501 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { FilesetResolver, PoseLandmarker } from "@mediapipe/tasks-vision";
+import {
+  Activity, AlertTriangle, ArrowDownToLine, Bell, Camera, Check, CheckCircle2,
+  ChevronRight, CircleHelp, Clock3, Eye, EyeOff, FileText, Fingerprint,
+  Home, LockKeyhole, LogOut, MessageSquare, Monitor, Moon, MoreHorizontal,
+  Play, Plus, Radio, RefreshCw, Shield, ShieldCheck, Siren, Smartphone,
+  Sparkles, Square, Trash2, UserRound, Video, X, Zap,
+} from "lucide-react";
+import { useAuthState, useReviewedAlert, useSmsSetup } from "./api";
+import type { SecurityEvent, CameraStatus } from "./types";
+
+const STORAGE_KEY = "ai-guard.events.v1";
+const DB_NAME = "ai-guard-local-clips";
+const DB_STORE = "approved-clips";
+type Route = "/" | "/events" | "/summary" | "/settings";
+type ClipRecord = { blob: Blob; createdAt: string };
+type SmsSettings = { appId: string; externalId: string; phone: string };
+
+function getOwnerExternalId(): string {
+  const key = "ai-guard.onesignal.externalId";
+  let value = localStorage.getItem(key);
+  if (!value) {
+    value = `owner-${crypto.randomUUID()}`;
+    localStorage.setItem(key, value);
+  }
+  return value;
+}
+
+function readEvents(): SecurityEvent[] {
+  try {
+    const parsed = JSON.parse(localStorage.getItem(STORAGE_KEY) || "[]") as SecurityEvent[];
+    return Array.isArray(parsed) ? parsed : [];
+  } catch { return []; }
+}
+function openClipDb(): Promise<IDBDatabase> {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(DB_NAME, 1);
+    request.onupgradeneeded = () => request.result.createObjectStore(DB_STORE, { keyPath: "key" });
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+async function saveClip(key: string, blob: Blob) {
+  const db = await openClipDb();
+  await new Promise<void>((resolve, reject) => {
+    const tx = db.transaction(DB_STORE, "readwrite");
+    tx.objectStore(DB_STORE).put({ key, blob, createdAt: new Date().toISOString() });
+    tx.oncomplete = () => resolve();
+    tx.onerror = () => reject(tx.error);
+  });
+  db.close();
+}
+async function getClip(key: string): Promise<Blob | undefined> {
+  const db = await openClipDb();
+  const found = await new Promise<ClipRecord | undefined>((resolve, reject) => {
+    const request = db.transaction(DB_STORE, "readonly").objectStore(DB_STORE).get(key);
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+  db.close();
+  return found?.blob;
+}
+function IconLabel({ children }: { children: React.ReactNode }) { return <>{children}</>; }
+function timeLabel(date: string) {
+  return new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }).format(new Date(date));
+}
+function dateLabel(date: Date) {
+  return new Intl.DateTimeFormat(undefined, { weekday: "long", month: "long", day: "numeric", year: "numeric" }).format(date);
+}
+
+export default function App() {
+  const [route, setRoute] = useState<Route>((location.pathname as Route) || "/");
+  const [events, setEvents] = useState<SecurityEvent[]>(readEvents);
+  const auth = useAuthState();
+  const sms = useSmsSetup();
+  const alert = useReviewedAlert();
+  const [cameraStatus, setCameraStatus] = useState<CameraStatus>("idle");
+  const [cameraError, setCameraError] = useState("");
+  const [movementScore, setMovementScore] = useState<number | null>(null);
+  const [showRawView, setShowRawView] = useState(false);
+  const [candidateModal, setCandidateModal] = useState(false);
+  const [smsEvent, setSmsEvent] = useState<SecurityEvent | null>(null);
+  const [loginPin, setLoginPin] = useState("");
+  const [loginError, setLoginError] = useState("");
+  const [filter, setFilter] = useState("all");
+  const [viewingClip, setViewingClip] = useState<string | null>(null);
+  const [clipUrl, setClipUrl] = useState("");
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const landmarkerRef = useRef<PoseLandmarker | null>(null);
+  const rafRef = useRef<number>(0);
+  const lastPoseRef = useRef<number[][] | null>(null);
+  const lastCandidateRef = useRef(0);
+  const clipChunksRef = useRef<Blob[]>([]);
+  const recorderRef = useRef<MediaRecorder | null>(null);
+  const recorderTimerRef = useRef<number | null>(null);
+  const startRecorderRef = useRef<(stream: MediaStream) => void>(() => undefined);
+  const memoryClipsRef = useRef<Map<string, Blob>>(new Map());
+  const lastScoreUpdateRef = useRef(0);
+  const [smsForm, setSmsForm] = useState<SmsSettings>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem("ai-guard.sms.settings") || "{}") as Partial<SmsSettings>;
+      return { appId: saved.appId || "", phone: saved.phone || "", externalId: saved.externalId || getOwnerExternalId() };
+    } catch {
+      return { appId: "", phone: "", externalId: getOwnerExternalId() };
+    }
+  });
+  const [smsConsent, setSmsConsent] = useState(false);
+  const [manualTitle, setManualTitle] = useState("");
+  const [manualDetail, setManualDetail] = useState("");
+  const [toast, setToast] = useState("");
+
+  const saveEvents = useCallback((next: SecurityEvent[]) => {
+    setEvents(next);
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch { setToast("Local storage is unavailable; event changes could not be saved."); }
+  }, []);
+  const addEvent = useCallback((input: Pick<SecurityEvent, "kind" | "title" | "detail" | "movementScore">, clip?: Blob) => {
+    const id = crypto.randomUUID();
+    const event: SecurityEvent = { ...input, id, createdAt: new Date().toISOString(), status: "pending" };
+    if (clip) memoryClipsRef.current.set(id, clip);
+    saveEvents([event, ...readEvents()]);
+    setToast("Review candidate added on this device.");
+    return event;
+  }, [saveEvents]);
+  const counts = useMemo(() => ({
+    total: events.length,
+    pending: events.filter((event) => event.status === "pending").length,
+    approved: events.filter((event) => event.status === "approved").length,
+  }), [events]);
+
+  useEffect(() => {
+    const onPop = () => setRoute((location.pathname as Route) || "/");
+    window.addEventListener("popstate", onPop);
+    return () => window.removeEventListener("popstate", onPop);
+  }, []);
+  useEffect(() => {
+    if (toast) { const timer = window.setTimeout(() => setToast(""), 3200); return () => clearTimeout(timer); }
+  }, [toast]);
+  const navigate = (to: Route) => {
+    history.pushState({}, "", to);
+    setRoute(to);
+    window.scrollTo(0, 0);
+  };
+
+  const stopCamera = useCallback(() => {
+    cancelAnimationFrame(rafRef.current);
+    landmarkerRef.current?.close();
+    landmarkerRef.current = null;
+    const activeStream = streamRef.current;
+    streamRef.current = null;
+    if (recorderTimerRef.current !== null) window.clearTimeout(recorderTimerRef.current);
+    recorderTimerRef.current = null;
+    recorderRef.current?.stop();
+    recorderRef.current = null;
+    activeStream?.getTracks().forEach((track) => track.stop());
+    clipChunksRef.current = [];
+    memoryClipsRef.current.clear();
+    setCameraStatus("idle");
+    setMovementScore(null);
+    setShowRawView(false);
+    lastPoseRef.current = null;
+    const canvas = canvasRef.current;
+    if (canvas) canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
+  }, []);
+
+  startRecorderRef.current = (activeStream) => {
+    if (streamRef.current !== activeStream || !("MediaRecorder" in window)) return;
+    try {
+      const segmentChunks: Blob[] = [];
+      const recorder = new MediaRecorder(activeStream);
+      recorder.ondataavailable = (event) => {
+        if (event.data.size) segmentChunks.push(event.data);
+      };
+      recorder.onstop = () => {
+        if (streamRef.current !== activeStream) return;
+        if (segmentChunks.length) {
+          const type = recorder.mimeType || segmentChunks[0].type || "video/webm";
+          clipChunksRef.current = [new Blob(segmentChunks, { type })];
+        }
+        startRecorderRef.current(activeStream);
+      };
+      recorder.start(1000);
+      recorderRef.current = recorder;
+      recorderTimerRef.current = window.setTimeout(() => {
+        if (recorder.state === "recording") recorder.stop();
+      }, 5000);
+    } catch {
+      recorderRef.current = null;
+    }
+  };
+
+  const startCamera = useCallback(async () => {
+    setCameraStatus("starting");
+    setCameraError("");
+    try {
+      if (!navigator.mediaDevices?.getUserMedia) throw new Error("This browser cannot access a camera. Use a secure, up-to-date browser.");
+      const stream = await navigator.mediaDevices.getUserMedia({
+        video: { width: { ideal: 1280 }, height: { ideal: 720 }, facingMode: { ideal: "user" } },
+        audio: false,
+      });
+      streamRef.current = stream;
+      const video = videoRef.current;
+      if (!video) throw new Error("Camera preview could not be initialized.");
+      video.srcObject = stream;
+      await video.play();
+      const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.35/wasm");
+      const modelAssetPath = "https://storage.googleapis.com/mediapipe-models/pose_landmarker/pose_landmarker_lite/float16/1/pose_landmarker_lite.task";
+      let landmarker: PoseLandmarker;
+      try {
+        landmarker = await PoseLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath, delegate: "GPU" },
+          runningMode: "VIDEO",
+          numPoses: 1,
+        });
+      } catch {
+        landmarker = await PoseLandmarker.createFromOptions(vision, {
+          baseOptions: { modelAssetPath, delegate: "CPU" },
+          runningMode: "VIDEO",
+          numPoses: 1,
+        });
+      }
+      landmarkerRef.current = landmarker;
+      lastPoseRef.current = null;
+      setCameraStatus("monitoring");
+      startRecorderRef.current(stream);
+      const render = () => {
+        const canvas = canvasRef.current;
+        const ctx = canvas?.getContext("2d");
+        if (!canvas || !ctx || !videoRef.current || !landmarkerRef.current) return;
+        const videoEl = videoRef.current;
+        if (videoEl.readyState >= 2) {
+          if (canvas.width !== videoEl.videoWidth) { canvas.width = videoEl.videoWidth; canvas.height = videoEl.videoHeight; }
+          ctx.clearRect(0, 0, canvas.width, canvas.height);
+          try {
+            const result = landmarkerRef.current.detectForVideo(videoEl, performance.now());
+            const landmarks = result.landmarks?.[0];
+            if (landmarks?.length) {
+              const links: [number, number][] = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
+              ctx.lineWidth = Math.max(2, canvas.width * .004);
+              ctx.strokeStyle = "#c9e486";
+              for (const [a,b] of links) {
+                const first = landmarks[a], second = landmarks[b];
+                if (first.visibility !== undefined && first.visibility < .35 || second.visibility !== undefined && second.visibility < .35) continue;
+                ctx.beginPath(); ctx.moveTo(first.x * canvas.width, first.y * canvas.height); ctx.lineTo(second.x * canvas.width, second.y * canvas.height); ctx.stroke();
+              }
+              ctx.fillStyle = "#e5f4b5";
+              for (const point of landmarks) {
+                if (point.visibility !== undefined && point.visibility < .35) continue;
+                ctx.beginPath(); ctx.arc(point.x * canvas.width, point.y * canvas.height, Math.max(2, canvas.width * .006), 0, Math.PI * 2); ctx.fill();
+              }
+              const active = [11,12,13,14,15,16,23,24].map((index) => [landmarks[index].x, landmarks[index].y]);
+              let score = 0;
+              if (lastPoseRef.current) {
+                const movement = active.reduce((sum, point, index) => sum + Math.hypot(point[0] - lastPoseRef.current![index][0], point[1] - lastPoseRef.current![index][1]), 0) / active.length;
+                score = Math.min(0.97, movement * 5.2);
+                if (Date.now() - lastScoreUpdateRef.current >= 250) {
+                  lastScoreUpdateRef.current = Date.now();
+                  setMovementScore(score);
+                }
+                if (movement > .07 && Date.now() - lastCandidateRef.current > 90000) {
+                  lastCandidateRef.current = Date.now();
+                  const clip = clipChunksRef.current.at(-1);
+                  addEvent({ kind: "possible-activity", title: "Possible activity", detail: "Pose movement crossed an experimental threshold. This does not identify forced entry, objects, people, cause, or intent.", movementScore: score }, clip);
+                }
+              }
+              lastPoseRef.current = active;
+            } else { lastPoseRef.current = null; setMovementScore(null); }
+          } catch { /* Skip a frame when inference is busy; do not interrupt camera flow. */ }
+        }
+        rafRef.current = requestAnimationFrame(render);
+      };
+      rafRef.current = requestAnimationFrame(render);
+    } catch (error) {
+      const activeStream = streamRef.current;
+      streamRef.current = null;
+      if (recorderTimerRef.current !== null) window.clearTimeout(recorderTimerRef.current);
+      recorderTimerRef.current = null;
+      recorderRef.current?.stop();
+      recorderRef.current = null;
+      activeStream?.getTracks().forEach((track) => track.stop());
+      clipChunksRef.current = [];
+      memoryClipsRef.current.clear();
+      landmarkerRef.current?.close();
+      landmarkerRef.current = null;
+      setCameraStatus("error");
+      setCameraError(error instanceof Error ? error.message : "Camera or pose model could not be started.");
+    }
+  }, [addEvent]);
+
+  useEffect(() => () => {
+    cancelAnimationFrame(rafRef.current);
+    const activeStream = streamRef.current;
+    streamRef.current = null;
+    if (recorderTimerRef.current !== null) window.clearTimeout(recorderTimerRef.current);
+    recorderRef.current?.stop();
+    activeStream?.getTracks().forEach((track) => track.stop());
+    landmarkerRef.current?.close();
+    memoryClipsRef.current.clear();
+    clipChunksRef.current = [];
+  }, []);
+
+  const approveEvent = async (event: SecurityEvent) => {
+    const clip = memoryClipsRef.current.get(event.id);
+    let clipKey: string | undefined;
+    if (clip) {
+      clipKey = `clip-${event.id}`;
+      try { await saveClip(clipKey, clip); memoryClipsRef.current.delete(event.id); }
+      catch { setToast("Could not save the clip locally. Event metadata is still available."); clipKey = undefined; }
+    }
+    saveEvents(readEvents().map((entry) => entry.id === event.id ? { ...entry, status: "approved", approvedAt: new Date().toISOString(), ...(clipKey ? { clipKey } : {}) } : entry));
+    setToast(clipKey ? "Approved. Clip saved to this device." : "Event approved. No clip was available to save.");
+  };
+  const dismissEvent = (event: SecurityEvent) => {
+    memoryClipsRef.current.delete(event.id);
+    saveEvents(readEvents().map((entry) => entry.id === event.id ? { ...entry, status: "dismissed" } : entry));
+    setToast("Candidate dismissed.");
+  };
+  const createManual = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!manualTitle.trim()) return;
+    addEvent({ kind: "manual-review", title: manualTitle.trim(), detail: manualDetail.trim() || "Added by the owner for manual review." });
+    setManualTitle(""); setManualDetail(""); setCandidateModal(false);
+  };
+  const openLocalClip = async (event: SecurityEvent) => {
+    if (!event.clipKey) return;
+    try {
+      const blob = await getClip(event.clipKey);
+      if (!blob) { setToast("This approved clip is not available in local storage."); return; }
+      setClipUrl(URL.createObjectURL(blob)); setViewingClip(event.id);
+    } catch { setToast("Could not open the locally saved clip."); }
+  };
+  const closeClip = () => { if (clipUrl) URL.revokeObjectURL(clipUrl); setClipUrl(""); setViewingClip(null); };
+  const clearSavedClips = async () => {
+    if (!confirm("Delete all approved video clips stored in this browser? Event metadata will remain.")) return;
+    try {
+      const db = await openClipDb();
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(DB_STORE, "readwrite");
+        tx.objectStore(DB_STORE).clear();
+        tx.oncomplete = () => resolve();
+        tx.onerror = () => reject(tx.error);
+      });
+      db.close();
+      saveEvents(readEvents().map((event) => ({ ...event, clipKey: undefined })));
+      setToast("Approved clips deleted from this browser.");
+    } catch {
+      setToast("Saved clips could not be deleted.");
+    }
+  };
+  const login = async (e: React.FormEvent) => {
+    e.preventDefault(); setLoginError("");
+    try { await auth.login(loginPin); setLoginPin(""); }
+    catch (error) { setLoginError(error instanceof Error ? error.message : "Could not sign in."); }
+  };
+  const saveSmsSetup = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!smsConsent) return;
+    try {
+      await sms.subscribe({ ...smsForm, consent: true });
+      localStorage.setItem("ai-guard.sms.settings", JSON.stringify(smsForm));
+      setToast("SMS subscription setup completed.");
+    } catch { /* Hook exposes inline error. */ }
+  };
+  const todayEvents = events.filter((event) => new Date(event.createdAt).toDateString() === new Date().toDateString()).sort((a,b) => a.createdAt.localeCompare(b.createdAt));
+  const approvedSms = async () => {
+    if (!smsEvent) return;
+    try {
+      await alert.send({ appId: smsForm.appId, externalId: smsForm.externalId, message: `AI Guard: ${smsEvent.title}. ${smsEvent.detail}`.slice(0, 320), confirmed: true });
+      setSmsEvent(null); setToast("Reviewed alert sent by SMS.");
+    } catch { /* Hook exposes inline error. */ }
+  };
+
+  if (auth.loading && !auth.status) return <div className="login-page"><div className="login-art"><Brand /></div><div className="login-form-wrap"><div className="login-form"><div className="skeleton" style={{ height: 32, width: 220, marginBottom: 16 }} /><div className="skeleton" style={{ height: 13, width: 290, marginBottom: 30 }} /><div className="skeleton" style={{ height: 42, width: "100%" }} /></div></div></div>;
+  if (!auth.status) return <main className="login-page"><section className="login-art"><Brand /></section><section className="login-form-wrap"><div className="login-form"><div className="eyebrow">OWNER ACCESS</div><h2>Could not verify access.</h2><p>{auth.error || "The security service did not respond."}</p><button className="btn btn-primary" onClick={() => void auth.refresh()}>Retry</button></div></section></main>;
+  if (!auth.status.configured) return <main className="login-page">
+    <section className="login-art"><Brand /><div className="login-copy"><div className="eyebrow">OWNER ACCESS REQUIRED</div><h1>Private by default.</h1><p>Set the APP_ACCESS_PIN secret in this Replit project before using the camera or notification controls.</p></div></section>
+    <section className="login-form-wrap"><div className="login-form"><div className="eyebrow">SETUP REQUIRED</div><h2>Owner sign-in is not configured.</h2><p>Add the access PIN in Replit Secrets, then reload this page. The app will remain locked until it is available.</p>{auth.error && <div className="notice error">{auth.error}</div>}<button className="btn btn-primary" onClick={() => void auth.refresh()}>Check again</button></div></section>
+  </main>;
+  if (!auth.status.authenticated) return <main className="login-page">
+    <section className="login-art"><Brand /><div className="login-copy"><div className="eyebrow">PRIVATE BY DESIGN</div><h1>Your place.<br/>Your eyes.</h1><p>Camera frames and pose processing stay in this browser. Sign in to manage owner-only alert settings.</p></div><div className="login-foot">LOCAL CAMERA · HUMAN REVIEW · OWNER CONTROL</div></section>
+    <section className="login-form-wrap"><form className="login-form" onSubmit={login}><div className="eyebrow">OWNER ACCESS</div><h2>Welcome back.</h2><p>Enter your access PIN to continue to AI Guard.</p><div className="form-field"><label htmlFor="pin">Owner access PIN</label><input id="pin" type="password" inputMode="numeric" autoComplete="current-password" value={loginPin} onChange={(e) => setLoginPin(e.target.value)} required /></div>{loginError && <div className="notice error" role="alert">{loginError}</div>}{auth.error && <div className="notice error" role="alert">{auth.error}<button type="button" className="text-link" onClick={() => void auth.refresh()}>Retry status check</button></div>}<button className="btn btn-primary" type="submit" disabled={!loginPin}>Sign in <ChevronRight size={15}/></button><div className="notice info" style={{marginTop:17}}>Local monitoring and event history remain on this device.</div></form></section>
+  </main>;
+
+  const nav: { path: Route; label: string; icon: React.ReactNode }[] = [
+    { path: "/", label: "Monitor", icon: <Monitor/> }, { path: "/events", label: "Events", icon: <Activity/> },
+    { path: "/summary", label: "Daily digest", icon: <FileText/> }, { path: "/settings", label: "Settings", icon: <MoreHorizontal/> },
+  ];
+  const visibleEvents = events.filter((event) => filter === "all" || event.status === filter).sort((a,b) => b.createdAt.localeCompare(a.createdAt));
+  return <div className="app-shell">
+    <aside className="sidebar">
+      <Brand />
+      <div className="nav-label">PROPERTY</div>
+      <nav className="nav-list" aria-label="Main navigation">
+        {nav.map((item) => <a key={item.path} href={item.path} className={`nav-link ${route === item.path ? "active" : ""}`} aria-current={route === item.path ? "page" : undefined} onClick={(e) => { e.preventDefault(); navigate(item.path); }}>{item.icon}{item.label}</a>)}
+      </nav>
+      <div className="sidebar-bottom"><div className="local-badge"><strong><span className="pulse-dot"/>{cameraStatus === "monitoring" ? "Monitoring locally" : "Private by default"}</strong><p>Video and pose analysis never leave this browser.</p></div><button className="account-link" onClick={() => auth.status?.authenticated ? void auth.logout().then(() => auth.refresh()) : navigate("/settings")}><span className="account-avatar">OW</span><span style={{flex:1}}>Property owner</span>{auth.status?.authenticated ? <LogOut size={14}/> : <UserRound size={14}/>}</button></div>
+    </aside>
+    <main className="main">
+      <header className="topbar"><div className="breadcrumb">AI GUARD / {route === "/" ? "LIVE MONITOR" : route.slice(1).replace("-", " ").toUpperCase()}</div><div className="top-right"><span className="top-date">{new Intl.DateTimeFormat(undefined,{weekday:"short",month:"short",day:"numeric"}).format(new Date())}</span><span className="status-chip"><span className="pulse-dot"/>{cameraStatus === "monitoring" ? "LIVE · LOCAL" : "DEVICE PRIVATE"}</span></div></header>
+
+      {route === "/" && <section className="page">
+        <div className="page-heading"><div><div className="eyebrow">AT A GLANCE / PROPERTY FRONT</div><h1>Live monitor</h1><p className="lede">One camera. Processed here, never sent away.</p></div><button className="btn btn-quiet" onClick={() => setCandidateModal(true)}><Plus/> Add manual review</button></div>
+        <div className="monitor-layout">
+          <section className="panel monitor-panel">
+            <div className="panel-head"><div className="panel-title"><Camera/> FRONT CAMERA <span className="tag">{cameraStatus === "monitoring" ? "ACTIVE" : cameraStatus === "starting" ? "STARTING" : "STANDBY"}</span></div><span className="mono" style={{fontSize:9,color:"var(--muted)"}}>CAM 01 · THIS DEVICE</span></div>
+            <div className="camera-window">
+              <video ref={videoRef} className="camera-source" muted playsInline aria-hidden="true" style={{display:cameraStatus === "monitoring" && showRawView ? "block" : "none"}} />
+              <canvas ref={canvasRef} className="camera-canvas" aria-label="Local pose stick-figure visualization" style={{display:showRawView ? "none" : "block"}} />
+              {cameraStatus !== "monitoring" && <div className="camera-empty">
+                <div className="camera-icon">{cameraStatus === "error" ? <AlertTriangle/> : <Camera/>}</div>
+                <h2>{cameraStatus === "starting" ? "Preparing local monitor" : cameraStatus === "error" ? "Camera could not start" : "Camera is off"}</h2>
+                <p>{cameraStatus === "error" ? cameraError : cameraStatus === "starting" ? "Requesting camera access and loading the on-device pose model." : "Start monitoring when you are ready. Your browser will ask for camera permission."}</p>
+                {cameraStatus === "error" ? <button className="btn btn-light" onClick={() => void startCamera()}><RefreshCw/> Try again</button> : cameraStatus === "idle" && <button className="btn btn-light" onClick={() => void startCamera()}><Play/> Start local monitor</button>}
+              </div>}
+              {cameraStatus === "monitoring" && <><div className="camera-overlay-label"><span className="pulse-dot"/> LOCAL POSE VIEW</div><div className="camera-overlay-right">NO RAW IMAGE DISPLAYED</div></>}
+            </div>
+            <div className="camera-caption"><span><strong>{showRawView ? "Raw camera view" : "Privacy view"}</strong> · {showRawView ? "Visible on this device only" : "Stick figure only, processed on-device"}</span><button className="text-link" type="button" disabled={cameraStatus !== "monitoring"} onClick={() => {
+              if (showRawView) setShowRawView(false);
+              else if (confirm("Show the raw camera feed on this device? It stays in this browser and is not uploaded.")) setShowRawView(true);
+            }}>{showRawView ? "Return to privacy view" : "Reveal raw view"}</button></div>
+          </section>
+          <div className="monitor-side">
+            <section className="panel signal-card"><div className="signal-label"><span>Pose movement cue</span><Activity size={14}/></div><div className="signal-number">{movementScore === null ? "—" : `${Math.round(movementScore * 100)}%`}</div><div className="signal-note">{movementScore === null ? "Waiting for local pose movement." : "Heuristic movement level only. This is not a threat probability."}</div><div className="movement-bar"><span style={{width:`${movementScore ? Math.min(100, movementScore*100) : 0}%`}}/></div></section>
+            <section className="panel monitor-controls"><div className="signal-label"><span>Monitor controls</span><Shield size={14}/></div><div className="control-row">{cameraStatus === "monitoring" ? <button className="btn btn-danger" onClick={stopCamera}><Square/> Stop camera</button> : <button className="btn btn-primary" onClick={() => void startCamera()} disabled={cameraStatus === "starting"}><Play/> {cameraStatus === "starting" ? "Starting…" : "Start camera"}</button>}</div><div className="warning-note"><AlertTriangle/> The pose model is experimental. It can only flag possible activity for your review.</div></section>
+          </div>
+        </div>
+        <div className="summary-strip">
+          <Metric title="Today's events" value={String(todayEvents.length)} detail="Stored on this device"/>
+          <Metric title="Awaiting review" value={String(counts.pending)} detail="No automatic notifications"/>
+          <Metric title="Approved clips" value={String(events.filter(e=>e.clipKey).length)} detail="Saved locally in this browser"/>
+        </div>
+        <div className="section-row"><h2>Recent activity</h2><a className="text-link" href="/events" onClick={(e)=>{e.preventDefault();navigate("/events");}}>Review event log <ChevronRight size={13}/></a></div>
+        <div className="panel">{events.length ? <EventList events={events.slice().sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,4)} onApprove={approveEvent} onDismiss={dismissEvent} onSms={setSmsEvent} onOpenClip={openLocalClip}/> : <Empty icon={<ShieldCheck/>} title="All clear, for now" text="No review candidates have been recorded on this device."/>}</div>
+        <div className="disclaimer"><strong>Prototype limits.</strong> Activity cues are experimental and can be wrong. AI Guard does not identify a person, weapon, forced entry, damage, or intent. Monitoring stops when this browser tab closes or sleeps; this is not a monitored alarm system. No SMS or emergency call is sent automatically.</div>
+      </section>}
+
+      {route === "/events" && <section className="page events-page">
+        <div className="page-heading"><div><div className="eyebrow">ON THIS DEVICE</div><h1>Event review</h1><p className="lede">Review the metadata locally. Nothing here is a confirmed incident.</p></div><button className="btn btn-primary" onClick={()=>setCandidateModal(true)}><Plus/> Add manual review</button></div>
+        <div className="toolbar" style={{marginBottom:14}}>{["all","pending","approved","dismissed"].map(item=><button key={item} className={`filter-btn ${filter===item?"selected":""}`} onClick={()=>setFilter(item)}>{item === "all" ? `All · ${events.length}` : `${item[0].toUpperCase()+item.slice(1)} · ${events.filter(e=>e.status===item).length}`}</button>)}</div>
+        <div className="panel">{visibleEvents.length ? <EventList events={visibleEvents} onApprove={approveEvent} onDismiss={dismissEvent} onSms={setSmsEvent} onOpenClip={openLocalClip}/> : <Empty icon={<Activity/>} title={filter==="all"?"No events stored yet":`No ${filter} events`} text={filter==="all"?"Possible activity appears here for your review. You can also add a manual review entry.":"Try another filter to see locally stored event metadata."}/>}</div>
+        <div className="disclaimer"><strong>Review, not a verdict.</strong> Pose/movement logic only creates a possible-activity candidate. It cannot establish forced entry, identify objects or people, or infer intent.</div>
+      </section>}
+
+      {route === "/summary" && <section className="page">
+        <div className="page-heading"><div><div className="eyebrow">LOCAL EVENT METADATA</div><h1>Daily digest</h1><p className="lede">{dateLabel(new Date())} · Derived only from events stored in this browser.</p></div><span className="status-chip"><LockKeyhole size={13}/> ON DEVICE</span></div>
+        <div className="digest-grid">
+          <section className="digest-hero"><div className="eyebrow">TODAY / {todayEvents.length ? "ACTIVITY LOGGED" : "QUIET LOG"}</div><h2>{todayEvents.length ? `${todayEvents.length} ${todayEvents.length===1?"review candidate":"review candidates"} recorded today.` : "No review candidates logged today."}</h2><p>{todayEvents.length ? "This digest reflects local event metadata only. It is not an assessment of whether an incident occurred." : "No activity candidates have been saved today. An empty log cannot confirm the property is secure."}</p><div className="digest-stat-row"><div className="digest-stat"><b>{todayEvents.length}</b><span>Total today</span></div><div className="digest-stat"><b>{todayEvents.filter(e=>e.status==="pending").length}</b><span>Pending</span></div><div className="digest-stat"><b>{todayEvents.filter(e=>e.status==="approved").length}</b><span>Approved</span></div></div></section>
+          <section className="panel digest-card"><h3>Review status</h3><div className="bar-chart">{(["pending","approved","dismissed"] as const).map((status)=>{const n=todayEvents.filter(e=>e.status===status).length;return <div className="chart-line" key={status}><span>{status[0].toUpperCase()+status.slice(1)}</span><div className="chart-track"><span style={{width:`${todayEvents.length?Math.max(n?8:0,n/todayEvents.length*100):0}%`,background:status==="pending"?"#cda85d":status==="approved"?"#81a987":"#c28e83"}}/></div><b className="mono">{n}</b></div>})}</div><div className="notice info">Counts include only events created on this device today. No external activity data is used.</div></section>
+        </div>
+        <div className="section-row"><h2>Today's timeline</h2><a href="/events" className="text-link" onClick={(e)=>{e.preventDefault();navigate("/events");}}>Open all events <ChevronRight size={13}/></a></div>
+        <section className="panel digest-activity">{todayEvents.length ? todayEvents.map(event=><div key={event.id} className="activity-item"><span className="activity-time">{timeLabel(event.createdAt)}</span><div><strong>{event.title} <span className={`tag ${event.status}`}>{event.status}</span></strong><p>{event.detail}</p></div></div>) : <Empty icon={<Clock3/>} title="Nothing recorded today" text="New locally generated candidates will appear here once the monitor is running."/>}</section>
+        <div className="disclaimer"><strong>This digest is a log, not a security conclusion.</strong> A possible-activity candidate may be a false positive. No alerts are automatically sent from this page.</div>
+      </section>}
+
+      {route === "/settings" && <section className="page">
+        <div className="page-heading"><div><div className="eyebrow">OWNER CONTROL</div><h1>Settings</h1><p className="lede">Privacy, camera access, and optional reviewed SMS alerts.</p></div>{auth.status?.authenticated && <button className="btn btn-quiet" onClick={()=>void auth.logout().then(()=>auth.refresh())}><LogOut/> Sign out</button>}</div>
+        <div className="settings-grid">
+          <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><Fingerprint/> PRIVACY & CAMERA</div><p>Browser-only processing is the default. Camera access is granted only after you press start.</p><div className="setting-row"><div><strong>Camera permission</strong><span>{cameraStatus==="monitoring"?"Camera active in this browser":cameraStatus==="error"?"Camera could not start":"Not requested until you start monitoring"}</span></div><span className="tag">{cameraStatus==="monitoring"?"ACTIVE":"LOCAL"}</span></div><div className="setting-row"><div><strong>Pose processing</strong><span>MediaPipe model runs inside this browser session.</span></div><span className="tag">ON DEVICE</span></div><div className="setting-row"><div><strong>Unapproved clips</strong><span>Held in memory only; discarded when monitoring ends.</span></div><span className="tag">MEMORY</span></div><div className="setting-row"><div><strong>Approved clips</strong><span>Saved in this browser's IndexedDB only.</span></div><button className="btn btn-danger btn-small" onClick={()=>void clearSavedClips()}><Trash2/> Delete clips</button></div><div className="setting-row"><div><strong>Event metadata</strong><span>Stored in this browser's localStorage.</span></div><button className="btn btn-danger btn-small" onClick={()=>{if(confirm("Delete all locally stored event metadata? Saved clips are not deleted.")){memoryClipsRef.current.clear();saveEvents([]);setToast("Local event metadata deleted.");}}}><Trash2/> Clear events</button></div></section>
+          <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><MessageSquare/> REVIEWED SMS SETUP</div><p>Optional OneSignal SMS recipient setup. Subscription only happens after owner consent and sign-in.</p>{!auth.status?.authenticated && <div className="notice info">{auth.status?.configured ? "Sign in as the owner to configure SMS." : "Owner sign-in is not configured. Add an access PIN on the server to enable SMS setup."}</div>}
+            {auth.status?.authenticated && <form onSubmit={saveSmsSetup}>
+              <div className="form-field"><label htmlFor="appId">OneSignal App ID</label><input id="appId" value={smsForm.appId} onChange={e=>setSmsForm({...smsForm,appId:e.target.value})} placeholder="App UUID" required/><span className="mono" style={{fontSize:9,color:"var(--muted)"}}>Find it in OneSignal under Settings → Keys & IDs.</span></div>
+              <div className="form-field"><label htmlFor="phone">Phone number</label><input id="phone" type="tel" value={smsForm.phone} onChange={e=>setSmsForm({...smsForm,phone:e.target.value})} placeholder="+14155550123" pattern="\\+[1-9][0-9]{7,14}" required/><span className="mono" style={{fontSize:9,color:"var(--muted)"}}>E.164 format, including country code</span></div>
+              <div className="notice info">A private owner identifier is generated on this device. SMS carries text only; approved clips remain in this browser and are not shared with recipients.</div>
+              <label className="checkline"><input type="checkbox" checked={smsConsent} onChange={e=>setSmsConsent(e.target.checked)}/> I own or control this number and consent to receive AI Guard security SMS alerts.</label>
+              {sms.error && <div className="notice error" role="alert">{sms.error}</div>}
+              <button className="btn btn-primary" disabled={sms.loading||!smsConsent}>{sms.loading?"Setting up…":"Save SMS subscription"}</button>
+            </form>}
+            <div className="notice info" style={{marginTop:14}}>Sending requires event review, clip approval where available, SMS preview inspection, and a separate explicit confirmation. No automatic SMS or emergency calls.</div>
+          </section>
+          <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><Radio/> CAMERA CONNECTION</div><p>Camera-side audio is intentionally not simulated.</p><div className="setting-row"><div><strong>Intercom / talk-through</strong><span>Unavailable until a compatible camera-side speaker is paired.</span></div><span className="tag">UNAVAILABLE</span></div><div className="notice info">AI Guard does not access a microphone or transmit audio.</div></section>
+          <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><ShieldCheck/> OWNER ACCESS</div><p>Local camera monitoring remains private to this browser. OneSignal actions use the existing owner-protected service.</p><div className="setting-row"><div><strong>Owner status</strong><span>{auth.status?.authenticated?"Signed in":"Not signed in"}</span></div>{auth.status?.authenticated?<span className="tag approved">VERIFIED</span>:<button className="btn btn-light btn-small" onClick={()=>navigate("/")}>Sign in</button>}</div>{auth.error && <div className="notice error">{auth.error} <button className="text-link" onClick={()=>void auth.refresh()}>Retry</button></div>}</section>
+        </div>
+        <div className="disclaimer"><strong>Local means local.</strong> Camera frames, pose landmarks, and event clips are not uploaded. SMS setup and explicitly confirmed text messages are the only external actions. The browser must remain open for monitoring; this MVP does not run in the background.</div>
+      </section>}
+    </main>
+    {candidateModal && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setCandidateModal(false);}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="manual-title"><div className="modal-head"><div><h2 id="manual-title">Add manual review</h2><p>Create a local metadata entry. No clip or alert is created.</p></div><button className="icon-btn" aria-label="Close dialog" onClick={()=>setCandidateModal(false)}><X/></button></div><form onSubmit={createManual}><div className="form-field"><label htmlFor="manual-title-field">Entry title</label><input id="manual-title-field" autoFocus value={manualTitle} onChange={e=>setManualTitle(e.target.value)} placeholder="For example, check side gate" required maxLength={90}/></div><div className="form-field"><label htmlFor="manual-detail">Notes</label><textarea id="manual-detail" value={manualDetail} onChange={e=>setManualDetail(e.target.value)} placeholder="Optional note for your own review" maxLength={300}/></div><div className="modal-actions"><button type="button" className="btn btn-quiet" onClick={()=>setCandidateModal(false)}>Cancel</button><button className="btn btn-primary" disabled={!manualTitle.trim()}>Add to local log</button></div></form></section></div>}
+    {smsEvent && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setSmsEvent(null);}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="sms-preview"><div className="modal-head"><div><div className="eyebrow">OWNER CONFIRMATION</div><h2 id="sms-preview">Inspect SMS before sending</h2><p>This sends an actual external SMS to the configured owner recipient.</p></div><button className="icon-btn" aria-label="Close dialog" onClick={()=>setSmsEvent(null)}><X/></button></div><div className="notice info">Event: <strong>{smsEvent.title}</strong><br/>Recipient: <strong>{smsForm.phone || "No recipient configured"}</strong></div><div className="form-field"><label htmlFor="sms-message">Message preview</label><textarea id="sms-message" readOnly value={`AI Guard: ${smsEvent.title}. ${smsEvent.detail}`.slice(0,320)}/></div>{alert.error&&<div className="notice error" role="alert">{alert.error}</div>}<div className="notice error">Sending cannot be undone. AI Guard will not call emergency services.</div><div className="modal-actions"><button className="btn btn-quiet" onClick={()=>setSmsEvent(null)}>Not now</button><button className="btn btn-primary" disabled={alert.loading||!smsForm.appId||!smsForm.externalId||!smsForm.phone} onClick={()=>void approvedSms()}>{alert.loading?"Sending…":"Confirm and send SMS"}</button></div></section></div>}
+    {viewingClip && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)closeClip();}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="clip-title"><div className="modal-head"><div><h2 id="clip-title">Approved local clip</h2><p>This clip is stored in this browser only.</p></div><button className="icon-btn" aria-label="Close clip" onClick={closeClip}><X/></button></div><video controls autoPlay src={clipUrl} style={{width:"100%",borderRadius:7,background:"#173c38"}}/><div className="modal-actions"><a className="btn btn-light" href={clipUrl} download={`ai-guard-${viewingClip}.webm`}><ArrowDownToLine/> Download local copy</a><button className="btn btn-quiet" onClick={closeClip}>Close</button></div></section></div>}
+    {toast&&<div role="status" aria-live="polite" style={{position:"fixed",right:18,bottom:85,zIndex:30,background:"var(--forest-deep)",color:"#fff",padding:"12px 16px",borderRadius:7,fontSize:11,boxShadow:"0 8px 24px #173c3833"}}>{toast}</div>}
+  </div>;
+}
+
+function Brand() {
+  return <div className="brand"><div className="brand-mark"><ShieldCheck size={19}/></div><div><div className="brand-name">AI Guard</div><div className="brand-sub">LOCAL SECURITY</div></div></div>;
+}
+function Metric({title,value,detail}:{title:string;value:string;detail:string}) {
+  return <div className="panel metric-card"><div className="metric-title">{title}</div><div className="metric-value">{value}</div><div className="metric-detail">{detail}</div></div>;
+}
+function Empty({icon,title,text}:{icon:React.ReactNode;title:string;text:string}) {
+  return <div className="empty-state"><div className="empty-icon">{icon}</div><strong>{title}</strong><p>{text}</p></div>;
+}
+function EventList({events,onApprove,onDismiss,onSms,onOpenClip}:{events:SecurityEvent[];onApprove:(event:SecurityEvent)=>void;onDismiss:(event:SecurityEvent)=>void;onSms:(event:SecurityEvent)=>void;onOpenClip:(event:SecurityEvent)=>void}) {
+  return <div className="event-list">{events.map(event=><article className="event-row" key={event.id}>
+    <div className={`event-mark ${event.kind==="possible-activity"?"alert":""}`}>{event.kind==="possible-activity"?<Zap/>:<FileText/>}</div>
+    <div className="event-copy"><div className="event-title-line"><strong>{event.title}</strong><span className="event-time">{timeLabel(event.createdAt)} · {new Intl.DateTimeFormat(undefined,{month:"short",day:"numeric"}).format(new Date(event.createdAt))}</span></div><p>{event.detail}</p><div style={{display:"flex",gap:7,alignItems:"center",flexWrap:"wrap",marginTop:8}}><span className={`tag ${event.status}`}>{event.status}</span>{event.movementScore!==undefined&&<span className="tag">MOVEMENT CUE {Math.round(event.movementScore*100)}%</span>}{event.clipKey&&<button className="text-link" onClick={()=>onOpenClip(event)}><Video size={12}/> View approved clip</button>}{event.status==="approved"&&<button className="text-link" onClick={()=>onSms(event)}><MessageSquare size={12}/> Prepare SMS</button>}</div>
+      {event.status==="pending"&&<div className="event-review" style={{marginTop:10}}><button className="btn btn-light btn-small" onClick={()=>onApprove(event)}><Check/> Approve event</button><button className="btn btn-quiet btn-small" onClick={()=>onDismiss(event)}><X/> Dismiss</button></div>}
+    </div>
+  </article>)}</div>;
+}
