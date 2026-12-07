@@ -14,13 +14,13 @@ import { createMovementDetector, jointPositions, MOVEMENT_RULE } from "./evaluat
 import { useLiveAlerts } from "./alerts/useLiveAlerts";
 import AutoAlertPanel from "./alerts/AutoAlertPanel";
 import TwilioSetupCard from "./alerts/TwilioSetupCard";
+import { TRIAL_MESSAGE_PREVIEW, TRIAL_TEMPLATE, type SmsSettings } from "./alerts/sms";
 
 const STORAGE_KEY = "ai-guard.events.v1";
 const DB_NAME = "ai-guard-local-clips";
 const DB_STORE = "approved-clips";
 type Route = "/" | "/events" | "/summary" | "/settings" | "/evaluation";
 type ClipRecord = { blob: Blob; createdAt: string };
-type SmsSettings = { from: string; phone: string };
 
 function readEvents(): SecurityEvent[] {
   try {
@@ -99,9 +99,10 @@ export default function App() {
   const [smsForm, setSmsForm] = useState<SmsSettings>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("ai-guard.twilio.settings.v1") || "{}") as Partial<SmsSettings>;
-      return { from: typeof saved.from === "string" ? saved.from : "", phone: typeof saved.phone === "string" ? saved.phone : "" };
+      const mode = saved.mode === "trial" || saved.mode === "standard" ? saved.mode : saved.from ? "standard" : "trial";
+      return { mode, from: mode === "standard" && typeof saved.from === "string" ? saved.from : "", phone: typeof saved.phone === "string" ? saved.phone : "" };
     } catch {
-      return { from: "", phone: "" };
+      return { mode: "trial", from: "", phone: "" };
     }
   });
   const [smsConsent, setSmsConsent] = useState(false);
@@ -129,7 +130,7 @@ export default function App() {
     const receipt = liveAlerts.receipt;
     if (!receipt) return;
     saveEvents(eventsRef.current.map((event) => event.burstId && receipt.burstIds.includes(event.burstId) ?
-      { ...event, smsStatus: receipt.status, smsError: receipt.error, smsMessageId: receipt.messageId } : event));
+      { ...event, smsStatus: receipt.status, smsError: receipt.error, smsMessageId: receipt.messageId, smsMode: receipt.mode } : event));
   }, [liveAlerts.receipt, saveEvents]);
   const counts = useMemo(() => ({
     total: events.length,
@@ -397,17 +398,17 @@ export default function App() {
         setToast("Could not disarm the previous recipient. SMS setup was not changed.");
         return;
       }
-      await sms.save({ ...smsForm, consent: true });
+      await sms.save({ ...smsForm, consent: true, trialAcknowledged: smsForm.mode === "trial" });
       try { localStorage.setItem("ai-guard.twilio.settings.v1", JSON.stringify(smsForm)); }
       catch { setToast("Twilio settings saved for this session. Browser storage is unavailable."); return; }
-      setToast("Twilio sender verified and recipient saved. No SMS sent. Arm automatic SMS when ready.");
+      setToast(smsForm.mode === "trial" ? "Trial preset and recipient saved. No SMS sent. Arm trial alerts when ready." : "Twilio sender verified and recipient saved. No SMS sent. Arm automatic SMS when ready.");
     } catch { /* Hook exposes inline error. */ }
   };
   const todayEvents = events.filter((event) => new Date(event.createdAt).toDateString() === new Date().toDateString()).sort((a,b) => a.createdAt.localeCompare(b.createdAt));
   const approvedSms = async () => {
     if (!smsEvent || !sms.readiness?.setup) return;
     try {
-      await alert.send({ ...sms.readiness.setup, message: `AI Guard: ${smsEvent.title}. ${smsEvent.detail}`.slice(0, 320), confirmed: true });
+      await alert.send({ ...sms.readiness.setup, message: sms.readiness.setup.mode === "trial" ? TRIAL_TEMPLATE : `AI Guard: ${smsEvent.title}. ${smsEvent.detail}`.slice(0, 320), confirmed: true, trialAcknowledged: sms.readiness.setup.mode === "trial" });
       setSmsEvent(null); setToast("Twilio accepted the SMS request. Delivery is not yet confirmed.");
     } catch { /* Hook exposes inline error. */ }
   };
@@ -510,7 +511,23 @@ export default function App() {
       </section>}
     </main>
     {candidateModal && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setCandidateModal(false);}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="manual-title"><div className="modal-head"><div><h2 id="manual-title">Add manual review</h2><p>Create a local metadata entry. No clip or alert is created.</p></div><button className="icon-btn" aria-label="Close dialog" onClick={()=>setCandidateModal(false)}><X/></button></div><form onSubmit={createManual}><div className="form-field"><label htmlFor="manual-title-field">Entry title</label><input id="manual-title-field" autoFocus value={manualTitle} onChange={e=>setManualTitle(e.target.value)} placeholder="For example, check side gate" required maxLength={90}/></div><div className="form-field"><label htmlFor="manual-detail">Notes</label><textarea id="manual-detail" value={manualDetail} onChange={e=>setManualDetail(e.target.value)} placeholder="Optional note for your own review" maxLength={300}/></div><div className="modal-actions"><button type="button" className="btn btn-quiet" onClick={()=>setCandidateModal(false)}>Cancel</button><button className="btn btn-primary" disabled={!manualTitle.trim()}>Add to local log</button></div></form></section></div>}
-    {smsEvent && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setSmsEvent(null);}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="sms-preview"><div className="modal-head"><div><div className="eyebrow">OWNER CONFIRMATION</div><h2 id="sms-preview">Inspect SMS before sending</h2><p>This sends an actual external SMS through Twilio to the saved recipient.</p></div><button className="icon-btn" aria-label="Close dialog" onClick={()=>setSmsEvent(null)}><X/></button></div><div className="notice info">Event: <strong>{smsEvent.title}</strong><br/>From: <strong>{sms.readiness?.setup?.from || "No sender saved"}</strong><br/>Recipient: <strong>{sms.readiness?.setup?.phone || "No recipient saved"}</strong></div><div className="form-field"><label htmlFor="sms-message">Message preview</label><textarea id="sms-message" readOnly value={`AI Guard: ${smsEvent.title}. ${smsEvent.detail}`.slice(0,320)}/></div>{alert.error&&<div className="notice error" role="alert">{alert.error}</div>}<div className="notice error">Sending cannot be undone; Twilio charges may apply. This manual message is separate from armed automatic alerts. AI Guard will not call emergency services.</div><div className="modal-actions"><button className="btn btn-quiet" onClick={()=>setSmsEvent(null)}>Not now</button><button className="btn btn-primary" disabled={alert.loading||!sms.readiness?.setup} onClick={()=>void approvedSms()}>{alert.loading?"Sending…":"Confirm and send SMS"}</button></div></section></div>}
+    {smsEvent && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setSmsEvent(null);}}>
+      <section className="modal" role="dialog" aria-modal="true" aria-labelledby="sms-preview">
+        <div className="modal-head"><div><div className="eyebrow">OWNER CONFIRMATION</div>
+          <h2 id="sms-preview">{sms.readiness?.setup?.mode === "trial" ? "Confirm trial preset SMS" : "Inspect SMS before sending"}</h2>
+          <p>This sends an actual external SMS through Twilio to the saved recipient.</p></div>
+          <button className="icon-btn" aria-label="Close dialog" onClick={()=>setSmsEvent(null)}><X/></button></div>
+        <div className="notice info">Event: <strong>{smsEvent.title}</strong><br/>
+          From: <strong>{sms.readiness?.setup?.mode === "trial" ? "Twilio-provided trial sender" : sms.readiness?.setup?.from || "No sender saved"}</strong><br/>
+          Recipient: <strong>{sms.readiness?.setup?.phone || "No recipient saved"}</strong></div>
+        <div className="form-field"><label htmlFor="sms-message">{sms.readiness?.setup?.mode === "trial" ? "Trial preset information — not literal SMS wording" : "Message preview"}</label>
+          <textarea id="sms-message" readOnly value={sms.readiness?.setup?.mode === "trial" ? TRIAL_MESSAGE_PREVIEW : `AI Guard: ${smsEvent.title}. ${smsEvent.detail}`.slice(0,320)}/></div>
+        {alert.error&&<div className="notice error" role="alert">{alert.error}</div>}
+        <div className="notice error">Sending cannot be undone and consumes trial allowance or incurs Twilio charges. This manual message is separate from armed automatic alerts. AI Guard will not call emergency services.</div>
+        {sms.readiness?.setup?.mode === "trial" && <p>By confirming, you acknowledge that you verified this US recipient and previewed the sms_internal_alerts preset in Twilio. The SMS will not contain this event’s details.</p>}
+        <div className="modal-actions"><button className="btn btn-quiet" onClick={()=>setSmsEvent(null)}>Not now</button>
+          <button className="btn btn-primary" disabled={alert.loading||!sms.readiness?.setup} onClick={()=>void approvedSms()}>{alert.loading?"Sending…":sms.readiness?.setup?.mode === "trial" ? "Confirm and send trial preset" : "Confirm and send SMS"}</button></div>
+      </section></div>}
     {viewingClip && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)closeClip();}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="clip-title"><div className="modal-head"><div><h2 id="clip-title">Approved local clip</h2><p>This clip is stored in this browser only.</p></div><button className="icon-btn" aria-label="Close clip" onClick={closeClip}><X/></button></div><video controls autoPlay src={clipUrl} style={{width:"100%",borderRadius:7,background:"#173c38"}}/><div className="modal-actions"><a className="btn btn-light" href={clipUrl} download={`ai-guard-${viewingClip}.webm`}><ArrowDownToLine/> Download local copy</a><button className="btn btn-quiet" onClick={closeClip}>Close</button></div></section></div>}
     {toast&&<div role="status" aria-live="polite" style={{position:"fixed",right:18,bottom:85,zIndex:30,background:"var(--forest-deep)",color:"#fff",padding:"12px 16px",borderRadius:7,fontSize:11,boxShadow:"0 8px 24px #173c3833"}}>{toast}</div>}
   </div>;
@@ -528,7 +545,7 @@ function Empty({icon,title,text}:{icon:React.ReactNode;title:string;text:string}
 function EventList({events,onApprove,onDismiss,onSms,onOpenClip}:{events:SecurityEvent[];onApprove:(event:SecurityEvent)=>void;onDismiss:(event:SecurityEvent)=>void;onSms:(event:SecurityEvent)=>void;onOpenClip:(event:SecurityEvent)=>void}) {
   return <div className="event-list">{events.map(event=><article className="event-row" key={event.id}>
     <div className={`event-mark ${event.kind==="possible-activity"?"alert":""}`}>{event.kind==="possible-activity"?<Zap/>:<FileText/>}</div>
-    <div className="event-copy"><div className="event-title-line"><strong>{event.title}</strong><span className="event-time">{timeLabel(event.createdAt)} · {new Intl.DateTimeFormat(undefined,{month:"short",day:"numeric"}).format(new Date(event.createdAt))}</span></div><p>{event.detail}</p><div style={{display:"flex",gap:7,alignItems:"center",flexWrap:"wrap",marginTop:8}}><span className={`tag ${event.status}`}>Clip review: {event.status}</span>{event.movementScore!==undefined&&<span className="tag">MOVEMENT CUE {Math.round(event.movementScore*100)}%</span>}{event.smsStatus&&<span className={`tag ${event.smsStatus === "queued" ? "approved" : "pending"}`}>SMS {event.smsStatus}{event.smsStatus === "queued" ? " · delivery unconfirmed" : ""}</span>}{event.clipKey&&<button className="text-link" onClick={()=>onOpenClip(event)}><Video size={12}/> View approved clip</button>}{event.status==="approved"&&<button className="text-link" onClick={()=>onSms(event)}><MessageSquare size={12}/> Send another SMS manually</button>}</div>
+    <div className="event-copy"><div className="event-title-line"><strong>{event.title}</strong><span className="event-time">{timeLabel(event.createdAt)} · {new Intl.DateTimeFormat(undefined,{month:"short",day:"numeric"}).format(new Date(event.createdAt))}</span></div><p>{event.detail}</p><div style={{display:"flex",gap:7,alignItems:"center",flexWrap:"wrap",marginTop:8}}><span className={`tag ${event.status}`}>Clip review: {event.status}</span>{event.movementScore!==undefined&&<span className="tag">MOVEMENT CUE {Math.round(event.movementScore*100)}%</span>}{event.smsStatus&&<span className={`tag ${event.smsStatus === "queued" ? "approved" : "pending"}`}>{event.smsMode === "trial" ? "TRIAL PRESET SMS" : "SMS"} {event.smsStatus}{event.smsStatus === "queued" ? " · delivery unconfirmed" : ""}</span>}{event.clipKey&&<button className="text-link" onClick={()=>onOpenClip(event)}><Video size={12}/> View approved clip</button>}{event.status==="approved"&&<button className="text-link" onClick={()=>onSms(event)}><MessageSquare size={12}/> Send another SMS manually</button>}</div>
       {event.smsError&&<p role="status">{event.smsError}</p>}
       {event.status==="pending"&&<div className="event-review" style={{marginTop:10}}><button className="btn btn-light btn-small" onClick={()=>onApprove(event)}><Check/> {event.kind === "manual-review" ? "Mark reviewed" : "Approve clip saving"}</button><button className="btn btn-quiet btn-small" onClick={()=>onDismiss(event)}><X/> Dismiss clip</button></div>}
     </div>

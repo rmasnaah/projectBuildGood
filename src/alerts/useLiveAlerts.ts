@@ -74,6 +74,7 @@ export function useLiveAlerts(authenticated: boolean) {
         setReceipt({
           status: "suppressed", incidentId, burstIds: pair.map((b) => b.id), burstTimes: pair.map((b) => b.occurredAt),
           nextAllowedAt: statusRef.current.nextAllowedAt, recordedAt: now,
+          mode: statusRef.current.mode,
           error: "Repeat SMS limited to one attempt every five minutes.",
         });
       } else {
@@ -89,7 +90,7 @@ export function useLiveAlerts(authenticated: boolean) {
           setError(message);
           setReceipt({
             status: "unknown", incidentId, burstIds: pair.map((b) => b.id), burstTimes: pair.map((b) => b.occurredAt),
-            nextAllowedAt: Date.now() + SMS_REPEAT_MS, recordedAt: Date.now(), error: message,
+            nextAllowedAt: Date.now() + SMS_REPEAT_MS, recordedAt: Date.now(), error: message, mode: statusRef.current.mode,
           });
           statusRef.current = { ...statusRef.current, nextAllowedAt: Date.now() + SMS_REPEAT_MS };
           setStatus(statusRef.current);

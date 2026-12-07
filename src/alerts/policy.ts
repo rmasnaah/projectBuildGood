@@ -1,4 +1,5 @@
 import { MAX_SAMPLE_GAP_MS, MOVEMENT_THRESHOLD } from "../evaluation/movement";
+import type { SmsMode } from "./sms";
 
 export const BURST_WINDOW_MS = 30_000;
 export const QUIET_SEPARATION_MS = 1_000;
@@ -15,11 +16,14 @@ export type AutoReceipt = {
   error?: string;
   nextAllowedAt: number;
   recordedAt: number;
+  mode?: SmsMode;
 };
 export type AutoStatus = {
   armed: boolean;
   recipient?: string;
   sender?: string;
+  mode?: SmsMode;
+  template?: string;
   nextAllowedAt: number;
   latest?: AutoReceipt;
 };

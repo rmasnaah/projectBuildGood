@@ -7,6 +7,7 @@ import {
 } from "../src/alerts/policy";
 import { MOVEMENT_THRESHOLD } from "../src/evaluation/movement";
 import type { SmsSendResult } from "./twilio";
+import { TRIAL_ROUTE_KEY } from "../src/alerts/sms";
 
 type Entry = { nextAllowedAt: number; receipts: AutoReceipt[] };
 type Ledger = Record<string, Entry>;
@@ -78,6 +79,7 @@ export function createAutoAlertService(file: string, send: Sender, now = Date.no
           receipt: {
             status: "suppressed", burstIds: bursts.map((b) => b.id), burstTimes: bursts.map((b) => b.occurredAt), incidentId,
             nextAllowedAt: entry.nextAllowedAt, recordedAt,
+            mode: from === TRIAL_ROUTE_KEY ? "trial" : "standard",
             error: "Repeat SMS limited to one attempt every five minutes.",
           } satisfies AutoReceipt,
         };
@@ -85,6 +87,7 @@ export function createAutoAlertService(file: string, send: Sender, now = Date.no
         const receipt: AutoReceipt = {
           status: "unknown", burstIds: bursts.map((b) => b.id), burstTimes: bursts.map((b) => b.occurredAt), incidentId,
           nextAllowedAt: recordedAt + SMS_REPEAT_MS, recordedAt,
+          mode: from === TRIAL_ROUTE_KEY ? "trial" : "standard",
           error: "The provider outcome is not yet known. Do not assume delivery.",
         };
         entry.nextAllowedAt = receipt.nextAllowedAt;

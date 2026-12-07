@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createTwilioClient, validPhone } from "./twilio";
+import { TRIAL_TEMPLATE } from "../src/alerts/sms";
 
 const credentials = () => ({ accountSid: `AC${"1".repeat(32)}`, authToken: "dummy-test-token" });
 const sid = `SM${"2".repeat(32)}`;
@@ -79,4 +80,57 @@ test("invalid configuration and input make no network request", async () => {
   assert.equal(calls, 0);
   assert.equal(validPhone("+12025550123"), true);
   assert.equal(validPhone("2025550123"), false);
+});
+test("trial sending uses only the fixed preset and recipient, without an owned From number", async () => {
+  const methods: string[] = [];
+  const client = createTwilioClient(credentials, mockHttp((url, init) => {
+    methods.push(init.method ?? "GET");
+    if (url.endsWith(`/${credentials().accountSid}.json`)) return json({ type: "Trial" });
+    assert.match(url, /\/Messages\.json$/);
+    const fields = new URLSearchParams(String(init.body));
+    assert.deepEqual([...fields.keys()].sort(), ["Body", "To"]);
+    assert.equal(fields.get("To"), "+12025550123");
+    assert.equal(fields.get("Body"), TRIAL_TEMPLATE);
+    return json({ sid, status: "queued" }, 201);
+  }));
+  assert.deepEqual(await client.sendTrial("+12025550123"), { status: "queued", messageId: sid });
+  assert.deepEqual(methods, ["GET", "POST"]);
+});
+test("upgraded or unrecognized accounts cannot send a trial template as literal text", async () => {
+  for (const type of ["Full", "unknown"]) {
+    let posts = 0;
+    const client = createTwilioClient(credentials, mockHttp((_url, init) => {
+      if (init.method === "POST") posts++;
+      return json({ type });
+    }));
+    assert.equal((await client.sendTrial("+12025550123")).status, "failed");
+    assert.equal(posts, 0);
+  }
+});
+test("trial recipient format rejects non +1 recipients before any network request", async () => {
+  let calls = 0;
+  const client = createTwilioClient(credentials, mockHttp(() => { calls++; throw new Error(); }));
+  assert.equal((await client.sendTrial("+442071838750")).status, "failed");
+  assert.equal(calls, 0);
+});
+test("Twilio enforces verified recipients and trial failures remain visible", async () => {
+  let posts = 0;
+  const client = createTwilioClient(credentials, mockHttp((_url, init) => {
+    if (init.method !== "POST") return json({ type: "Trial" });
+    posts++;
+    return json({ code: 21608 }, 400);
+  }));
+  const result = await client.sendTrial("+12025550123");
+  assert.equal(result.status, "failed");
+  assert.match(result.error ?? "", /verified recipients/);
+  assert.equal(posts, 1);
+});
+test("ambiguous trial sends are not automatically retried", async () => {
+  let posts = 0;
+  const client = createTwilioClient(credentials, mockHttp((_url, init) => {
+    if (init.method !== "POST") return json({ type: "Trial" });
+    posts++; throw new Error("Response lost after request");
+  }));
+  assert.equal((await client.sendTrial("+12025550123")).status, "unknown");
+  assert.equal(posts, 1);
 });

@@ -1,28 +1,28 @@
 import { useCallback, useEffect, useState } from "react";
 import type { AutoReceipt, AutoStatus, BurstPair } from "./alerts/policy";
+import type { SmsSettings } from "./alerts/sms";
 
 export type AuthStatus = {
   authenticated: boolean;
   configured: boolean;
 };
 
-export type SmsSetupInput = {
-  from: string;
-  phone: string;
+export type SmsSetupInput = SmsSettings & {
   consent: boolean;
+  trialAcknowledged?: boolean;
 };
 
-export type ReviewedAlertInput = {
-  from: string;
-  phone: string;
+export type ReviewedAlertInput = SmsSettings & {
   message: string;
   confirmed: true;
+  trialAcknowledged?: boolean;
 };
 export type SmsReadiness = {
   configured: boolean;
   configurationError?: string;
   senders: { phoneNumber: string; friendlyName: string }[];
-  setup?: { from: string; phone: string };
+  accountType?: "Trial" | "Full" | "unknown";
+  setup?: SmsSettings;
 };
 
 async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
@@ -103,11 +103,11 @@ export function useSmsSetup(authenticated: boolean) {
     setLoading(true);
     setError(null);
     try {
-      const result = await apiRequest<{ saved: true; setup: { from: string; phone: string } }>("/api/sms/setup", {
+      const result = await apiRequest<{ saved: true; setup: SmsSettings }>("/api/sms/setup", {
         method: "POST",
         body: JSON.stringify(input),
       });
-      setReadiness((old) => ({ configured: true, senders: old?.senders ?? [], setup: result.setup }));
+      setReadiness((old) => ({ ...old, configured: true, senders: old?.senders ?? [], setup: result.setup }));
       return result;
     } catch (requestError) {
       const message = requestError instanceof Error ? requestError.message : "Could not configure SMS alerts.";

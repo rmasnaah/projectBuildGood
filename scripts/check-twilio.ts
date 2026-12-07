@@ -8,8 +8,8 @@ if (!client.configured()) {
   process.exitCode = 1;
 } else {
   try {
-    const senders = await client.senders();
-    console.log(JSON.stringify({ connected: true, smsCapableSenderCount: senders.length, messagesSent: 0 }));
+    const [senders, accountType] = await Promise.all([client.senders(), client.accountType()]);
+    console.log(JSON.stringify({ connected: true, accountType, smsCapableSenderCount: senders.length, messagesSent: 0 }));
   } catch (error) {
     console.error(error instanceof Error ? error.message : "Twilio connectivity check failed.");
     process.exitCode = 1;

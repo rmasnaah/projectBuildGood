@@ -18,6 +18,7 @@ export type SecurityEvent = {
   smsStatus?: "queued" | "failed" | "unknown" | "suppressed";
   smsError?: string;
   smsMessageId?: string;
+  smsMode?: "trial" | "standard";
 };
 
 export type CameraStatus = "idle" | "starting" | "monitoring" | "error";

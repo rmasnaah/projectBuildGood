@@ -1,13 +1,15 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { CameraStatus } from "../types";
 import type { useLiveAlerts } from "./useLiveAlerts";
+import type { SmsSettings } from "./sms";
+import { TRIAL_MESSAGE_PREVIEW } from "./sms";
 import "./auto-alerts.css";
 
 type AutoAlertState = ReturnType<typeof useLiveAlerts>;
 
 type AutoAlertPanelProps = {
   alerts: AutoAlertState;
-  settings: { from: string; phone: string };
+  settings: SmsSettings;
   cameraStatus: CameraStatus;
   onSettings?: () => void;
 };
@@ -22,7 +24,7 @@ function maskedPhone(phone: string | undefined) {
 function samePhone(a: string | undefined, b: string | undefined) {
   const left = a?.replace(/\D/g, "");
   const right = b?.replace(/\D/g, "");
-  return Boolean(left && right && left.slice(-4) === right.slice(-4));
+  return Boolean(left && right && left === right);
 }
 
 function formatTime(timestamp: number | null | undefined) {
@@ -78,6 +80,9 @@ export default function AutoAlertPanel({
   onSettings,
 }: AutoAlertPanelProps) {
   const [consent, setConsent] = useState(false);
+  useEffect(() => {
+    setConsent(false);
+  }, [settings.mode, settings.from, settings.phone]);
   const {
     status,
     error,
@@ -96,12 +101,19 @@ export default function AutoAlertPanel({
   } = alerts;
 
   const latestReceipt = receipt ?? status.latest ?? null;
-  const setupComplete = Boolean(settings.from.trim() && settings.phone.trim());
   const armed = status.armed;
+  const activeMode = armed ? status.mode ?? settings.mode : settings.mode;
+  const trialMode = activeMode === "trial";
+  const validTrialRecipient = /^\+1\d{10}$/.test(settings.phone.trim());
+  const setupComplete = trialMode
+    ? validTrialRecipient
+    : Boolean(settings.from.trim() && settings.phone.trim());
   const configuredRecipientMatches = samePhone(settings.phone, status.recipient);
+  const needsModeUpdate = armed && Boolean(status.mode) && status.mode !== settings.mode;
   const configuredSenderMatches = samePhone(settings.from, status.sender);
   const needsRecipientUpdate = armed && Boolean(settings.phone) && Boolean(status.recipient) && !configuredRecipientMatches;
-  const needsSenderUpdate = armed && Boolean(settings.from) && Boolean(status.sender) && !configuredSenderMatches;
+  const needsSenderUpdate = armed && settings.mode === "standard" && status.mode !== "trial" &&
+    Boolean(settings.from) && Boolean(status.sender) && !configuredSenderMatches;
   const label = statusLabel(
     armed,
     cameraStatus,
@@ -119,7 +131,7 @@ export default function AutoAlertPanel({
 
   const arm = () => {
     if (!canArm) return;
-    void configure({ ...settings, consent: true });
+    void configure({ ...settings, consent: true, trialAcknowledged: settings.mode === "trial" });
   };
 
   return (
@@ -183,6 +195,7 @@ export default function AutoAlertPanel({
                   <div>
                     <strong>{latestReceipt?.status === "queued" ? "SMS request queued" : latestReceipt?.status === "suppressed" ? "SMS not requested" : latestReceipt?.status === "failed" ? "SMS request failed" : "SMS outcome unknown"}</strong>
                     <span>{latestReceipt?.status === "queued" ? "Provider accepted the request; delivery is not confirmed." : latestReceipt?.status === "suppressed" ? "Five-minute repeat limit prevented another request." : latestReceipt?.error || "Check status for the latest available result."}</span>
+                    {latestReceipt?.mode && <span>{latestReceipt.mode === "trial" ? "Trial preset request" : "Standard route request"}</span>}
                   </div>
                   <time>{formatTime(latestReceipt?.recordedAt)}</time>
                 </li>
@@ -211,18 +224,24 @@ export default function AutoAlertPanel({
         <aside className="auto-alert__setup">
           <div className="auto-alert__recipient">
             <span className="auto-alert__section-label">SMS ROUTING · TWILIO</span>
-            <strong>Sender {armed ? maskedPhone(status.sender) : maskedPhone(settings.from)}</strong>
+            {activeMode === "trial" && <span className="tag pending" aria-label="Twilio trial route">TRIAL · FIXED PRESET</span>}
+            <strong>
+              Sender {activeMode === "trial"
+                ? "Twilio trial sender (provider assigned)"
+                : armed ? maskedPhone(status.sender) : maskedPhone(settings.from)}
+            </strong>
             <strong>Recipient {armed ? maskedPhone(status.recipient) : maskedPhone(settings.phone)}</strong>
             <span>{armed ? "Currently armed on the server" : consent ? "Route covered by your arming consent" : "Configured in Settings"}</span>
           </div>
 
-          {(needsRecipientUpdate || needsSenderUpdate) && (
+          {(needsRecipientUpdate || needsSenderUpdate || needsModeUpdate) && (
             <div className="auto-alert__notice is-warning" role="note">
               <strong>Twilio settings differ from the armed route.</strong>
               <span>
+                {needsModeUpdate && <>The armed route is {status.mode === "trial" ? "Trial" : "Standard"} mode. </>}
                 {needsSenderUpdate && <>The armed sender is {maskedPhone(status.sender)}. </>}
                 {needsRecipientUpdate && <>The armed recipient is {maskedPhone(status.recipient)}. </>}
-                Disarm, save the updated settings, then arm again to use the changed route.
+                Disarm, save the updated settings, then arm again to use the changed route. The active route cannot be changed while armed.
               </span>
             </div>
           )}
@@ -251,14 +270,22 @@ export default function AutoAlertPanel({
             <div className="auto-alert__arm-controls">
               <div className="auto-alert__message">
                 <span className="auto-alert__section-label">MESSAGE PREVIEW</span>
-                <p>{message}</p>
+                  <p>{trialMode ? TRIAL_MESSAGE_PREVIEW : message}</p>
               </div>
               {!setupComplete && (
                 <div className="auto-alert__notice is-warning" role="note">
                   <strong>SMS setup is incomplete.</strong>
-                  <span>Save a Twilio SMS sender and recipient in Settings before arming.</span>
+                    <span>{trialMode
+                      ? "Enter a verified US recipient in +1 followed by 10 digits in Settings."
+                      : "Save a Twilio SMS sender and recipient in Settings before arming."}</span>
                 </div>
               )}
+                {trialMode && (
+                  <div className="auto-alert__notice is-warning" role="note">
+                    <strong>Trial route limitations</strong>
+                    <span>Twilio supplies the sender and fixed preset wording. This preset has no AI Guard event details, uses trial allowance, and is limited to 5 verified US recipients during the provider’s 30-day trial. Not production security monitoring.</span>
+                  </div>
+                )}
               <label className="auto-alert__consent">
                 <input
                   type="checkbox"
@@ -266,7 +293,9 @@ export default function AutoAlertPanel({
                   onChange={(event) => setConsent(event.target.checked)}
                   disabled={busy || sending || !setupComplete}
                 />
-                <span>I consent to automatic SMS alerts to {maskedPhone(settings.phone)} from Twilio sender {maskedPhone(settings.from)}, and possible service/carrier charges. Arming applies to this signed-in browser session.</span>
+                  <span>{trialMode
+                    ? `I previewed Twilio’s fixed sms_internal_alerts preset, verified this US recipient in Twilio, and consent to automatic trial messages to ${maskedPhone(settings.phone)}. I understand Twilio enforces recipient eligibility and trial limits when sending.`
+                    : `I consent to automatic SMS alerts to ${maskedPhone(settings.phone)} from Twilio sender ${maskedPhone(settings.from)}, and possible service/carrier charges.`} Arming applies to this signed-in browser session.</span>
               </label>
               <button className="btn btn-primary auto-alert__action" type="button" onClick={arm} disabled={!canArm}>
                 {busy ? "Arming…" : sending ? "Request pending…" : "Arm automatic SMS"}
@@ -297,7 +326,9 @@ export default function AutoAlertPanel({
           </div>
           {latestReceipt?.messageId && (
             <div className="auto-alert__message-id">
-              <span className="auto-alert__section-label">QUEUED MESSAGE ID</span>
+              <span className="auto-alert__section-label">
+                {latestReceipt.mode === "trial" ? "TRIAL SMS REQUEST ID" : latestReceipt.mode === "standard" ? "STANDARD SMS REQUEST ID" : "QUEUED MESSAGE ID"}
+              </span>
               <code>{latestReceipt.messageId}</code>
               <span>Request recorded {formatTime(latestReceipt.recordedAt)} · provider queue acceptance is not delivery confirmation.</span>
             </div>

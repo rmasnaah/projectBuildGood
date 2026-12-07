@@ -6,6 +6,7 @@ import path from "node:path";
 import test from "node:test";
 import { createAutoAlertService, validatePair } from "./auto-alerts";
 import { AUTO_ALERT_MESSAGE, SMS_REPEAT_MS, createBurstTracker, type BurstPair } from "../src/alerts/policy";
+import { TRIAL_ROUTE_KEY } from "../src/alerts/sms";
 
 const APP = "00000000-0000-4000-8000-000000000000";
 const pair = (time: number): BurstPair => [
@@ -139,6 +140,21 @@ test("changing Twilio sender cannot bypass the recipient's five-minute limit", a
     }, () => 100_000);
     await service.trigger("sender-1", "same-recipient", randomUUID(), pair(100_000));
     assert.equal((await service.trigger("sender-2", "same-recipient", randomUUID(), pair(100_000))).status, "suppressed");
+    assert.equal(calls, 1);
+  } finally { await f.cleanup(); }
+});
+test("trial and standard routes share the same recipient repeat limit and retain mode labels", async () => {
+  const f = await fixture();
+  try {
+    let calls = 0;
+    const service = createAutoAlertService(f.file, async (from) => {
+      assert.equal(from, TRIAL_ROUTE_KEY);
+      calls++; return { status: "queued", messageId: "trial-preset" };
+    }, () => 100_000);
+    const trial = await service.trigger(TRIAL_ROUTE_KEY, "same-recipient", randomUUID(), pair(100_000));
+    assert.equal(trial.status, "queued"); assert.equal(trial.mode, "trial");
+    const standard = await service.trigger("standard-sender", "same-recipient", randomUUID(), pair(100_000));
+    assert.equal(standard.status, "suppressed"); assert.equal(standard.mode, "standard");
     assert.equal(calls, 1);
   } finally { await f.cleanup(); }
 });

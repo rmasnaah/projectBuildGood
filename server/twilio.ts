@@ -1,3 +1,5 @@
+import { TRIAL_TEMPLATE } from "../src/alerts/sms";
+
 export type SmsSendResult = {
   status: "queued" | "failed" | "unknown";
   messageId?: string;
@@ -33,7 +35,7 @@ export function createTwilioClient(credentials: () => Credentials, http: typeof 
   const request = async (suffix: string, init?: RequestInit) => {
     const { accountSid, authToken } = credentials();
     if (!configured()) throw new Error("Add valid TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN server secrets before configuring SMS.");
-    const response = await http(`https://api.twilio.com/2010-04-01/Accounts/${accountSid}/${suffix}`, {
+    const response = await http(`https://api.twilio.com/2010-04-01/Accounts/${accountSid}${suffix ? `/${suffix}` : ".json"}`, {
       ...init,
       headers: {
         ...init?.headers,
@@ -45,9 +47,41 @@ export function createTwilioClient(credentials: () => Credentials, http: typeof 
     const body = await response.json().catch(() => null);
     return { response, body };
   };
+  const accountType = async (): Promise<"Trial" | "Full" | "unknown"> => {
+    const { response, body } = await request("");
+    if (!response.ok) throw new Error(publicError(response.status, body?.code));
+    return body?.type === "Trial" || body?.type === "Full" ? body.type : "unknown";
+  };
+  const verifyTrialAccount = async () => {
+    if (await accountType() !== "Trial") throw new Error("Trial preset sending requires a Twilio Trial account. Use an owned sender in standard mode after upgrading.");
+  };
+  const createMessage = async (fields: Record<string, string>): Promise<SmsSendResult> => {
+    try {
+      const { response, body } = await request("Messages.json", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: new URLSearchParams(fields).toString(),
+      });
+      if (!response.ok) return {
+        status: response.status >= 500 ? "unknown" : "failed",
+        error: publicError(response.status, body?.code),
+      };
+      if (typeof body?.sid !== "string" || !/^SM[0-9a-f]{32}$/i.test(body.sid)) {
+        return { status: "unknown", error: "Twilio returned no message SID. Delivery is unknown; do not retry automatically." };
+      }
+      if (["failed", "undelivered", "canceled"].includes(body.status)) {
+        return { status: "failed", messageId: body.sid, error: "Twilio reported the message failed or was not delivered." };
+      }
+      return { status: "queued", messageId: body.sid };
+    } catch {
+      return { status: "unknown", error: "Could not confirm Twilio's response. Delivery is unknown; automatic retries are disabled to prevent duplicate messages." };
+    }
+  };
   return {
     configured,
     configurationError,
+    accountType,
+    verifyTrialAccount,
     async senders(): Promise<TwilioSender[]> {
       const { response, body } = await request("IncomingPhoneNumbers.json?PageSize=1000");
       if (!response.ok) throw new Error(publicError(response.status, body?.code));
@@ -71,26 +105,17 @@ export function createTwilioClient(credentials: () => Credentials, http: typeof 
       if (!validPhone(from) || !validPhone(to) || !message.trim() || message.length > 320) {
         return { status: "failed", error: "A valid sender, recipient and message are required." };
       }
-      try {
-        const { response, body } = await request("Messages.json", {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({ From: from, To: to, Body: message }).toString(),
-        });
-        if (!response.ok) return {
-          status: response.status >= 500 ? "unknown" : "failed",
-          error: publicError(response.status, body?.code),
-        };
-        if (typeof body?.sid !== "string" || !/^SM[0-9a-f]{32}$/i.test(body.sid)) {
-          return { status: "unknown", error: "Twilio returned no message SID. Delivery is unknown; do not retry automatically." };
-        }
-        if (["failed", "undelivered", "canceled"].includes(body.status)) {
-          return { status: "failed", messageId: body.sid, error: "Twilio reported the message failed or was not delivered." };
-        }
-        return { status: "queued", messageId: body.sid };
-      } catch {
-        return { status: "unknown", error: "Could not confirm Twilio's response. Delivery is unknown; automatic retries are disabled to prevent duplicate messages." };
+      return createMessage({ From: from, To: to, Body: message });
+    },
+    async sendTrial(to: string): Promise<SmsSendResult> {
+      if (!/^\+1\d{10}$/.test(to)) return { status: "failed", error: "Trial SMS requires a verified US recipient in +1 international format." };
+      try { await verifyTrialAccount(); }
+      catch (error) {
+        return { status: "failed", error: error instanceof Error ? error.message : "Could not verify trial eligibility. No message request was submitted." };
       }
+      // Twilio selects the trial sender. Never include a custom message, From,
+      // MessagingServiceSid, media or event details in this trial request.
+      return createMessage({ To: to, Body: TRIAL_TEMPLATE });
     },
   };
 }

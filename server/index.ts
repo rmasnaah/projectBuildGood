@@ -7,7 +7,9 @@ import express, { type NextFunction, type Request, type Response as ExpressRespo
 import { rateLimit } from "express-rate-limit";
 import { createServer as createViteServer } from "vite";
 import { createAutoAlertService, validatePair } from "./auto-alerts";
-import { createEnvironmentTwilioClient, validPhone } from "./twilio";
+import { createEnvironmentTwilioClient } from "./twilio";
+import { hasSmsConsent, parseSmsSettings } from "./sms-settings";
+import { sameSmsSettings, smsRouteKey, TRIAL_ROUTE_KEY, TRIAL_TEMPLATE, type SmsSettings } from "../src/alerts/sms";
 
 const app = express();
 const port = Number(process.env.PORT) || 5000;
@@ -58,8 +60,8 @@ const smsLimiter = rateLimit({
 type SessionRequest = Request & {
   session?: {
     owner?: boolean;
-    smsSetup?: { from: string; phone: string };
-    autoAlert?: { provider: "twilio"; from: string; phone: string; recipient: string };
+    smsSetup?: SmsSettings;
+    autoAlert?: SmsSettings & { provider: "twilio"; recipient: string };
   } | null;
 };
 
@@ -83,8 +85,16 @@ function safeString(value: unknown, maxLength: number): string | null {
 
 const twilio = createEnvironmentTwilioClient();
 const automaticAlerts = createAutoAlertService(
-  path.resolve(rootDir, "../.local/state/automatic-sms.json"), (from, to, message) => twilio.send(from, to, message),
+  path.resolve(rootDir, "../.local/state/automatic-sms.json"),
+  (from, to, message) => from === TRIAL_ROUTE_KEY ? twilio.sendTrial(to) : twilio.send(from, to, message),
 );
+const verifySmsSettings = (settings: SmsSettings) => settings.mode === "trial" ?
+  twilio.verifyTrialAccount() : twilio.verifySender(settings.from);
+const armedStatus = (config: SmsSettings & { recipient: string }) => ({
+  armed: true, mode: config.mode, recipient: config.recipient,
+  sender: config.mode === "trial" ? "Twilio-provided trial sender" : `•••• ${config.from.slice(-4)}`,
+  ...(config.mode === "trial" ? { template: TRIAL_TEMPLATE } : {}),
+});
 
 app.get("/api/auth/status", (req, res) => {
   res.json({
@@ -126,22 +136,23 @@ app.post("/api/auth/logout", requireOwner, (req, res) => {
 app.get("/api/sms/setup", requireOwner, async (req, res) => {
   if (!twilio.configured()) { res.json({ configured: false, senders: [], configurationError: twilio.configurationError() }); return; }
   try {
-    res.json({ configured: true, senders: await twilio.senders(), setup: (req as SessionRequest).session?.smsSetup });
+    const [senders, accountType] = await Promise.all([twilio.senders(), twilio.accountType()]);
+    res.json({ configured: true, senders, accountType, setup: parseSmsSettings((req as SessionRequest).session?.smsSetup) ?? undefined });
   } catch (error) {
     res.status(502).json({ error: error instanceof Error ? error.message : "Could not check Twilio sender numbers." });
   }
 });
 
 app.post("/api/sms/setup", requireOwner, smsLimiter, async (req, res) => {
-  const { from, phone, consent } = req.body ?? {};
-  if (!validPhone(from) || !validPhone(phone) || consent !== true) {
-    res.status(400).json({ error: "Enter a Twilio sender and consenting recipient in international format, starting with +." }); return;
+  const settings = parseSmsSettings(req.body);
+  if (!settings || !hasSmsConsent(req.body, settings)) {
+    res.status(400).json({ error: "Choose a mode and enter a consenting recipient. Trial mode also requires a US +1 recipient and confirmation that you verified it in Twilio and previewed the trial preset." }); return;
   }
   try {
-    await twilio.verifySender(from);
+    await verifySmsSettings(settings);
     const session = (req as SessionRequest).session!;
     delete session.autoAlert;
-    session.smsSetup = { from, phone };
+    session.smsSetup = settings;
     res.json({ saved: true, setup: session.smsSetup });
   } catch (error) {
     res.status(502).json({ error: error instanceof Error ? error.message : "Could not verify the Twilio sender. No settings were saved." });
@@ -150,26 +161,26 @@ app.post("/api/sms/setup", requireOwner, smsLimiter, async (req, res) => {
 
 app.get("/api/sms/auto/status", requireOwner, async (req, res) => {
   const config = (req as SessionRequest).session?.autoAlert;
-  if (config?.provider !== "twilio") { res.json({ armed: false, nextAllowedAt: 0 }); return; }
+  if (config?.provider !== "twilio" || !parseSmsSettings(config)) { res.json({ armed: false, nextAllowedAt: 0 }); return; }
   try {
-    res.json({ armed: true, recipient: config.recipient, sender: `•••• ${config.from.slice(-4)}`, ...await automaticAlerts.status(config.from, config.phone) });
+    res.json({ ...armedStatus(config), ...await automaticAlerts.status(smsRouteKey(config), config.phone) });
   } catch {
     res.status(503).json({ error: "Cannot read the automatic SMS safety ledger. Alerts cannot send until storage is available." });
   }
 });
 
 app.post("/api/sms/auto/arm", requireOwner, smsLimiter, async (req, res) => {
-  const { from, phone, consent } = req.body ?? {};
-  const saved = (req as SessionRequest).session?.smsSetup;
-  if (!validPhone(from) || !validPhone(phone) || consent !== true || saved?.from !== from || saved?.phone !== phone) {
-    res.status(400).json({ error: "Save this Twilio sender and consenting recipient in Settings before arming." }); return;
+  const settings = parseSmsSettings(req.body);
+  const saved = parseSmsSettings((req as SessionRequest).session?.smsSetup);
+  if (!settings || !saved || !hasSmsConsent(req.body, settings) || !sameSmsSettings(saved, settings)) {
+    res.status(400).json({ error: "Save this mode and recipient in Settings before arming, then confirm the message preview. Trial mode requires acknowledgement of the verified US recipient and Twilio preset." }); return;
   }
   try {
-    await twilio.verifySender(from);
-    const safety = await automaticAlerts.status(from, phone);
-    const config = { provider: "twilio" as const, from, phone, recipient: `•••• ${phone.slice(-4)}` };
+    await verifySmsSettings(settings);
+    const safety = await automaticAlerts.status(smsRouteKey(settings), settings.phone);
+    const config = { ...settings, provider: "twilio" as const, recipient: `•••• ${settings.phone.slice(-4)}` };
     (req as SessionRequest).session!.autoAlert = config;
-    res.json({ armed: true, recipient: config.recipient, sender: `•••• ${from.slice(-4)}`, ...safety });
+    res.json({ ...armedStatus(config), ...safety });
   } catch (error) {
     res.status(503).json({ error: error instanceof Error ? error.message : "Could not verify Twilio readiness or safety storage. Automatic SMS was not armed." });
   }
@@ -182,38 +193,39 @@ app.post("/api/sms/auto/disarm", requireOwner, (req, res) => {
 
 app.post("/api/sms/auto/trigger", requireOwner, smsLimiter, async (req, res) => {
   const config = (req as SessionRequest).session?.autoAlert;
-  if (config?.provider !== "twilio") { res.status(409).json({ error: "Automatic SMS is not armed for Twilio. Save the Twilio setup and arm it in Settings." }); return; }
+  if (config?.provider !== "twilio" || !parseSmsSettings(config)) { res.status(409).json({ error: "Automatic SMS is not armed for the current mode. Save the Twilio setup and arm it in Settings." }); return; }
   const { incidentId, bursts } = req.body ?? {};
   if (typeof incidentId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(incidentId) ||
     !validatePair(bursts, Date.now())) {
     res.status(400).json({ error: "Expected two distinct recent movement bursts, separated by at least one second and no more than 30 seconds." }); return;
   }
   try {
-    res.json(await automaticAlerts.trigger(config.from, config.phone, incidentId, bursts));
+    res.json(await automaticAlerts.trigger(smsRouteKey(config), config.phone, incidentId, bursts));
   } catch {
     res.status(503).json({ error: "Automatic SMS safety storage failed. Provider outcome may be unknown; do not assume delivery or retry with a new incident." });
   }
 });
 
 app.post("/api/sms/send", requireOwner, smsLimiter, async (req, res) => {
-  const { message, confirmed, from, phone } = req.body ?? {};
-  const setup = (req as SessionRequest).session?.smsSetup;
+  const { message, confirmed, trialAcknowledged } = req.body ?? {};
+  const setup = parseSmsSettings((req as SessionRequest).session?.smsSetup);
+  const expectedSetup = parseSmsSettings(req.body);
   const content = safeString(message, 320);
-  if (!setup || !content) {
-    res.status(400).json({ error: "Save a Twilio sender and recipient in Settings before sending a message." });
+  if (!setup || (setup.mode === "standard" && !content)) {
+    res.status(400).json({ error: "Save a Twilio mode and recipient in Settings before sending a message." });
     return;
   }
-  if (setup.from !== from || setup.phone !== phone) {
-    res.status(409).json({ error: "The saved SMS recipient or sender changed. Refresh Settings and review the message again." }); return;
+  if (!expectedSetup || !sameSmsSettings(setup, expectedSetup)) {
+    res.status(409).json({ error: "The saved SMS mode, recipient or sender changed. Refresh Settings and review the message again." }); return;
   }
-  if (confirmed !== true) {
+  if (confirmed !== true || (setup.mode === "trial" && trialAcknowledged !== true)) {
     res.status(400).json({ error: "Owner approval is required before an SMS can be sent." });
     return;
   }
 
   try {
-    await twilio.verifySender(setup.from);
-    const result = await twilio.send(setup.from, setup.phone, content);
+    await verifySmsSettings(setup);
+    const result = setup.mode === "trial" ? await twilio.sendTrial(setup.phone) : await twilio.send(setup.from, setup.phone, content!);
     if (result.status !== "queued") {
       res.status(502).json({ error: result.error || "Twilio did not confirm queue acceptance." }); return;
     }
