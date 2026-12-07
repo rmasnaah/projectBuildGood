@@ -13,23 +13,14 @@ import EvaluationPage from "./evaluation/EvaluationPage";
 import { createMovementDetector, jointPositions, MOVEMENT_RULE } from "./evaluation/movement";
 import { useLiveAlerts } from "./alerts/useLiveAlerts";
 import AutoAlertPanel from "./alerts/AutoAlertPanel";
+import TwilioSetupCard from "./alerts/TwilioSetupCard";
 
 const STORAGE_KEY = "ai-guard.events.v1";
 const DB_NAME = "ai-guard-local-clips";
 const DB_STORE = "approved-clips";
 type Route = "/" | "/events" | "/summary" | "/settings" | "/evaluation";
 type ClipRecord = { blob: Blob; createdAt: string };
-type SmsSettings = { appId: string; externalId: string; phone: string };
-
-function getOwnerExternalId(): string {
-  const key = "ai-guard.onesignal.externalId";
-  let value = localStorage.getItem(key);
-  if (!value) {
-    value = `owner-${crypto.randomUUID()}`;
-    localStorage.setItem(key, value);
-  }
-  return value;
-}
+type SmsSettings = { from: string; phone: string };
 
 function readEvents(): SecurityEvent[] {
   try {
@@ -77,7 +68,7 @@ export default function App() {
   const [route, setRoute] = useState<Route>((location.pathname as Route) || "/");
   const [events, setEvents] = useState<SecurityEvent[]>(readEvents);
   const auth = useAuthState();
-  const sms = useSmsSetup();
+  const sms = useSmsSetup(Boolean(auth.status?.authenticated));
   const alert = useReviewedAlert();
   const liveAlerts = useLiveAlerts(Boolean(auth.status?.authenticated));
   const { observe: observeMovement, reset: resetLiveAlerts } = liveAlerts;
@@ -107,16 +98,19 @@ export default function App() {
   const lastScoreUpdateRef = useRef(0);
   const [smsForm, setSmsForm] = useState<SmsSettings>(() => {
     try {
-      const saved = JSON.parse(localStorage.getItem("ai-guard.sms.settings") || "{}") as Partial<SmsSettings>;
-      return { appId: saved.appId || "", phone: saved.phone || "", externalId: saved.externalId || getOwnerExternalId() };
+      const saved = JSON.parse(localStorage.getItem("ai-guard.twilio.settings.v1") || "{}") as Partial<SmsSettings>;
+      return { from: typeof saved.from === "string" ? saved.from : "", phone: typeof saved.phone === "string" ? saved.phone : "" };
     } catch {
-      return { appId: "", phone: "", externalId: getOwnerExternalId() };
+      return { from: "", phone: "" };
     }
   });
   const [smsConsent, setSmsConsent] = useState(false);
   const [manualTitle, setManualTitle] = useState("");
   const [manualDetail, setManualDetail] = useState("");
   const [toast, setToast] = useState("");
+  useEffect(() => {
+    if (sms.readiness?.setup) setSmsForm(sms.readiness.setup);
+  }, [sms.readiness?.setup]);
 
   const saveEvents = useCallback((next: SecurityEvent[]) => {
     eventsRef.current = next;
@@ -403,17 +397,18 @@ export default function App() {
         setToast("Could not disarm the previous recipient. SMS setup was not changed.");
         return;
       }
-      await sms.subscribe({ ...smsForm, consent: true });
-      localStorage.setItem("ai-guard.sms.settings", JSON.stringify(smsForm));
-      setToast("SMS subscription setup completed.");
+      await sms.save({ ...smsForm, consent: true });
+      try { localStorage.setItem("ai-guard.twilio.settings.v1", JSON.stringify(smsForm)); }
+      catch { setToast("Twilio settings saved for this session. Browser storage is unavailable."); return; }
+      setToast("Twilio sender verified and recipient saved. No SMS sent. Arm automatic SMS when ready.");
     } catch { /* Hook exposes inline error. */ }
   };
   const todayEvents = events.filter((event) => new Date(event.createdAt).toDateString() === new Date().toDateString()).sort((a,b) => a.createdAt.localeCompare(b.createdAt));
   const approvedSms = async () => {
-    if (!smsEvent) return;
+    if (!smsEvent || !sms.readiness?.setup) return;
     try {
-      await alert.send({ appId: smsForm.appId, externalId: smsForm.externalId, message: `AI Guard: ${smsEvent.title}. ${smsEvent.detail}`.slice(0, 320), confirmed: true });
-      setSmsEvent(null); setToast("Reviewed alert sent by SMS.");
+      await alert.send({ ...sms.readiness.setup, message: `AI Guard: ${smsEvent.title}. ${smsEvent.detail}`.slice(0, 320), confirmed: true });
+      setSmsEvent(null); setToast("Twilio accepted the SMS request. Delivery is not yet confirmed.");
     } catch { /* Hook exposes inline error. */ }
   };
 
@@ -507,25 +502,15 @@ export default function App() {
         <AutoAlertPanel alerts={liveAlerts} settings={smsForm} cameraStatus={cameraStatus} />
         <div className="settings-grid">
           <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><Fingerprint/> PRIVACY & CAMERA</div><p>Browser-only processing is the default. Camera access is granted only after you press start.</p><div className="setting-row"><div><strong>Camera permission</strong><span>{cameraStatus==="monitoring"?"Camera active in this browser":cameraStatus==="error"?"Camera could not start":"Not requested until you start monitoring"}</span></div><span className="tag">{cameraStatus==="monitoring"?"ACTIVE":"LOCAL"}</span></div><div className="setting-row"><div><strong>Pose processing</strong><span>MediaPipe model runs inside this browser session.</span></div><span className="tag">ON DEVICE</span></div><div className="setting-row"><div><strong>Unapproved clips</strong><span>Held in memory only; discarded when monitoring ends.</span></div><span className="tag">MEMORY</span></div><div className="setting-row"><div><strong>Approved clips</strong><span>Saved in this browser's IndexedDB only.</span></div><button className="btn btn-danger btn-small" onClick={()=>void clearSavedClips()}><Trash2/> Delete clips</button></div><div className="setting-row"><div><strong>Event metadata</strong><span>Stored in this browser's localStorage.</span></div><button className="btn btn-danger btn-small" onClick={()=>{if(confirm("Delete all locally stored event metadata? Saved clips are not deleted.")){memoryClipsRef.current.clear();saveEvents([]);setToast("Local event metadata deleted.");}}}><Trash2/> Clear events</button></div></section>
-          <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><MessageSquare/> SMS RECIPIENT SETUP</div><p>Save a consenting recipient, then arm automatic SMS above. Once armed, no per-alert approval is needed.</p>{!auth.status?.authenticated && <div className="notice info">{auth.status?.configured ? "Sign in as the owner to configure SMS." : "Owner sign-in is not configured. Add an access PIN on the server to enable SMS setup."}</div>}
-            {auth.status?.authenticated && <form onSubmit={saveSmsSetup}>
-              <div className="form-field"><label htmlFor="appId">OneSignal App ID</label><input id="appId" value={smsForm.appId} onChange={e=>setSmsForm({...smsForm,appId:e.target.value})} placeholder="App UUID" required/><span className="mono" style={{fontSize:9,color:"var(--muted)"}}>Find it in OneSignal under Settings → Keys & IDs.</span></div>
-              <div className="form-field"><label htmlFor="phone">Phone number</label><input id="phone" type="tel" value={smsForm.phone} onChange={e=>setSmsForm({...smsForm,phone:e.target.value})} placeholder="+14155550123" pattern={"\\+[1-9][0-9]{7,14}"} required/><span className="mono" style={{fontSize:9,color:"var(--muted)"}}>E.164 format, including country code</span></div>
-              <div className="notice info">A private owner identifier is generated on this device. SMS carries text only; approved clips remain in this browser and are not shared with recipients.</div>
-              <label className="checkline"><input type="checkbox" checked={smsConsent} onChange={e=>setSmsConsent(e.target.checked)}/> I own or control this number and consent to receive AI Guard security SMS alerts.</label>
-              {sms.error && <div className="notice error" role="alert">{sms.error}</div>}
-              <button className="btn btn-primary" disabled={sms.loading||!smsConsent}>{sms.loading?"Setting up…":"Save SMS subscription"}</button>
-            </form>}
-            <div className="notice info" style={{marginTop:14}}>One-time arming enables automatic messages for two distinct bursts within 30 seconds. Clip review is independent of SMS. No emergency calls.</div>
-          </section>
+          <TwilioSetupCard settings={smsForm} onChange={setSmsForm} onSave={saveSmsSetup} consent={smsConsent} onConsent={setSmsConsent} setup={sms} />
           <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><Radio/> CAMERA CONNECTION</div><p>Camera-side audio is intentionally not simulated.</p><div className="setting-row"><div><strong>Intercom / talk-through</strong><span>Unavailable until a compatible camera-side speaker is paired.</span></div><span className="tag">UNAVAILABLE</span></div><div className="notice info">AI Guard does not access a microphone or transmit audio.</div></section>
-          <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><ShieldCheck/> OWNER ACCESS</div><p>Local camera monitoring remains private to this browser. OneSignal actions use the existing owner-protected service.</p><div className="setting-row"><div><strong>Owner status</strong><span>{auth.status?.authenticated?"Signed in":"Not signed in"}</span></div>{auth.status?.authenticated?<span className="tag approved">VERIFIED</span>:<button className="btn btn-light btn-small" onClick={()=>navigate("/")}>Sign in</button>}</div>{auth.error && <div className="notice error">{auth.error} <button className="text-link" onClick={()=>void auth.refresh()}>Retry</button></div>}</section>
+          <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><ShieldCheck/> OWNER ACCESS</div><p>Local camera monitoring remains private to this browser. Twilio actions use the owner-protected server; Twilio credentials never reach the browser.</p><div className="setting-row"><div><strong>Owner status</strong><span>{auth.status?.authenticated?"Signed in":"Not signed in"}</span></div>{auth.status?.authenticated?<span className="tag approved">VERIFIED</span>:<button className="btn btn-light btn-small" onClick={()=>navigate("/")}>Sign in</button>}</div>{auth.error && <div className="notice error">{auth.error} <button className="text-link" onClick={()=>void auth.refresh()}>Retry</button></div>}</section>
         </div>
-        <div className="disclaimer"><strong>Local means local.</strong> Camera frames, pose landmarks, and event clips are not uploaded. SMS setup, arming verification, and text alerts use OneSignal. The browser must remain open on Monitor; this MVP does not run in the background. Automatic arming lasts for this signed-in browser session.</div>
+        <div className="disclaimer"><strong>Local means local.</strong> Camera frames, pose landmarks, and event clips are not uploaded. Sender verification and SMS alerts use Twilio. The browser must remain open on Monitor; this MVP does not run in the background. Automatic arming lasts for this signed-in browser session.</div>
       </section>}
     </main>
     {candidateModal && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setCandidateModal(false);}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="manual-title"><div className="modal-head"><div><h2 id="manual-title">Add manual review</h2><p>Create a local metadata entry. No clip or alert is created.</p></div><button className="icon-btn" aria-label="Close dialog" onClick={()=>setCandidateModal(false)}><X/></button></div><form onSubmit={createManual}><div className="form-field"><label htmlFor="manual-title-field">Entry title</label><input id="manual-title-field" autoFocus value={manualTitle} onChange={e=>setManualTitle(e.target.value)} placeholder="For example, check side gate" required maxLength={90}/></div><div className="form-field"><label htmlFor="manual-detail">Notes</label><textarea id="manual-detail" value={manualDetail} onChange={e=>setManualDetail(e.target.value)} placeholder="Optional note for your own review" maxLength={300}/></div><div className="modal-actions"><button type="button" className="btn btn-quiet" onClick={()=>setCandidateModal(false)}>Cancel</button><button className="btn btn-primary" disabled={!manualTitle.trim()}>Add to local log</button></div></form></section></div>}
-    {smsEvent && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setSmsEvent(null);}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="sms-preview"><div className="modal-head"><div><div className="eyebrow">OWNER CONFIRMATION</div><h2 id="sms-preview">Inspect SMS before sending</h2><p>This sends an actual external SMS to the configured owner recipient.</p></div><button className="icon-btn" aria-label="Close dialog" onClick={()=>setSmsEvent(null)}><X/></button></div><div className="notice info">Event: <strong>{smsEvent.title}</strong><br/>Recipient: <strong>{smsForm.phone || "No recipient configured"}</strong></div><div className="form-field"><label htmlFor="sms-message">Message preview</label><textarea id="sms-message" readOnly value={`AI Guard: ${smsEvent.title}. ${smsEvent.detail}`.slice(0,320)}/></div>{alert.error&&<div className="notice error" role="alert">{alert.error}</div>}<div className="notice error">Sending cannot be undone. AI Guard will not call emergency services.</div><div className="modal-actions"><button className="btn btn-quiet" onClick={()=>setSmsEvent(null)}>Not now</button><button className="btn btn-primary" disabled={alert.loading||!smsForm.appId||!smsForm.externalId||!smsForm.phone} onClick={()=>void approvedSms()}>{alert.loading?"Sending…":"Confirm and send SMS"}</button></div></section></div>}
+    {smsEvent && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)setSmsEvent(null);}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="sms-preview"><div className="modal-head"><div><div className="eyebrow">OWNER CONFIRMATION</div><h2 id="sms-preview">Inspect SMS before sending</h2><p>This sends an actual external SMS through Twilio to the saved recipient.</p></div><button className="icon-btn" aria-label="Close dialog" onClick={()=>setSmsEvent(null)}><X/></button></div><div className="notice info">Event: <strong>{smsEvent.title}</strong><br/>From: <strong>{sms.readiness?.setup?.from || "No sender saved"}</strong><br/>Recipient: <strong>{sms.readiness?.setup?.phone || "No recipient saved"}</strong></div><div className="form-field"><label htmlFor="sms-message">Message preview</label><textarea id="sms-message" readOnly value={`AI Guard: ${smsEvent.title}. ${smsEvent.detail}`.slice(0,320)}/></div>{alert.error&&<div className="notice error" role="alert">{alert.error}</div>}<div className="notice error">Sending cannot be undone; Twilio charges may apply. This manual message is separate from armed automatic alerts. AI Guard will not call emergency services.</div><div className="modal-actions"><button className="btn btn-quiet" onClick={()=>setSmsEvent(null)}>Not now</button><button className="btn btn-primary" disabled={alert.loading||!sms.readiness?.setup} onClick={()=>void approvedSms()}>{alert.loading?"Sending…":"Confirm and send SMS"}</button></div></section></div>}
     {viewingClip && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)closeClip();}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="clip-title"><div className="modal-head"><div><h2 id="clip-title">Approved local clip</h2><p>This clip is stored in this browser only.</p></div><button className="icon-btn" aria-label="Close clip" onClick={closeClip}><X/></button></div><video controls autoPlay src={clipUrl} style={{width:"100%",borderRadius:7,background:"#173c38"}}/><div className="modal-actions"><a className="btn btn-light" href={clipUrl} download={`ai-guard-${viewingClip}.webm`}><ArrowDownToLine/> Download local copy</a><button className="btn btn-quiet" onClick={closeClip}>Close</button></div></section></div>}
     {toast&&<div role="status" aria-live="polite" style={{position:"fixed",right:18,bottom:85,zIndex:30,background:"var(--forest-deep)",color:"#fff",padding:"12px 16px",borderRadius:7,fontSize:11,boxShadow:"0 8px 24px #173c3833"}}>{toast}</div>}
   </div>;

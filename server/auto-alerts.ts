@@ -6,11 +6,11 @@ import {
   type AutoReceipt, type BurstPair,
 } from "../src/alerts/policy";
 import { MOVEMENT_THRESHOLD } from "../src/evaluation/movement";
+import type { SmsSendResult } from "./twilio";
 
 type Entry = { nextAllowedAt: number; receipts: AutoReceipt[] };
 type Ledger = Record<string, Entry>;
-type Proxy = (pathname: string, init: { method: "POST"; headers: Record<string, string>; body: string }) =>
-  Promise<{ response: { ok: boolean; status: number }; body: unknown }>;
+type Sender = (from: string, to: string, message: string, incidentId: string) => Promise<SmsSendResult>;
 
 export function validatePair(value: unknown, now: number): value is BurstPair {
   if (!Array.isArray(value) || value.length !== 2) return false;
@@ -24,10 +24,10 @@ export function validatePair(value: unknown, now: number): value is BurstPair {
 }
 
 /** A small durable development ledger: reserve before sending, serialize writes,
- * and keep idempotency keys even when the provider response is ambiguous.
+ * and keep incident IDs even when the provider response is ambiguous.
  * It is not shared across multiple server instances.
  */
-export function createAutoAlertService(file: string, proxy: Proxy, now = Date.now) {
+export function createAutoAlertService(file: string, send: Sender, now = Date.now) {
   let chain = Promise.resolve();
   const locked = <T,>(work: () => Promise<T>): Promise<T> => {
     const result = chain.then(work, work);
@@ -55,17 +55,17 @@ export function createAutoAlertService(file: string, proxy: Proxy, now = Date.no
     await writeFile(`${file}.tmp`, JSON.stringify(ledger), { mode: 0o600 });
     await rename(`${file}.tmp`, file);
   };
-  const keyFor = (appId: string, externalId: string) =>
-    createHash("sha256").update(`${appId}:${externalId}`).digest("hex");
+  const keyFor = (_from: string, to: string) =>
+    createHash("sha256").update(`twilio:${to}`).digest("hex");
   return {
-    async status(appId: string, externalId: string) {
+    async status(from: string, to: string) {
       return locked(async () => {
-        const entry = (await load())[keyFor(appId, externalId)];
+        const entry = (await load())[keyFor(from, to)];
         return { nextAllowedAt: entry?.nextAllowedAt ?? 0, latest: entry?.receipts.at(-1) };
       });
     },
-    async trigger(appId: string, externalId: string, incidentId: string, bursts: BurstPair): Promise<AutoReceipt> {
-      const key = keyFor(appId, externalId);
+    async trigger(from: string, to: string, incidentId: string, bursts: BurstPair): Promise<AutoReceipt> {
+      const key = keyFor(from, to);
       const reservation = await locked(async () => {
         const ledger = await load();
         const entry = ledger[key] ?? { nextAllowedAt: 0, receipts: [] };
@@ -96,25 +96,14 @@ export function createAutoAlertService(file: string, proxy: Proxy, now = Date.no
       if (!reservation.send) return reservation.receipt;
       const receipt = reservation.receipt;
       try {
-        const { response, body } = await proxy("/notifications", {
-          method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            app_id: appId, include_aliases: { external_id: [externalId] },
-            target_channel: "sms", contents: { en: AUTO_ALERT_MESSAGE },
-            idempotency_key: incidentId,
-          }),
-        });
-        const result = body as { id?: string } | null;
-        if (response.ok && typeof result?.id === "string" && result.id) {
-          receipt.status = "queued"; receipt.messageId = result.id; delete receipt.error;
-        } else {
-          receipt.status = response.status >= 500 ? "unknown" : "failed";
-          receipt.error = response.ok ? "OneSignal created no message. Check the active SMS subscription." :
-            `OneSignal rejected or could not complete the request (HTTP ${response.status}). Check SMS setup.`;
-        }
+        const result = await send(from, to, AUTO_ALERT_MESSAGE, incidentId);
+        receipt.status = result.status;
+        if (result.messageId) receipt.messageId = result.messageId;
+        if (result.error) receipt.error = result.error;
+        else delete receipt.error;
       } catch {
         receipt.status = "unknown";
-        receipt.error = "Connection to OneSignal failed. Delivery is unknown; automatic retries are disabled to prevent duplicates.";
+        receipt.error = "Connection to the SMS provider failed. Delivery is unknown; automatic retries are disabled to prevent duplicates.";
       }
       await locked(async () => {
         const ledger = await load();

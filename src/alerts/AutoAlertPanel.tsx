@@ -7,7 +7,7 @@ type AutoAlertState = ReturnType<typeof useLiveAlerts>;
 
 type AutoAlertPanelProps = {
   alerts: AutoAlertState;
-  settings: { appId: string; externalId: string; phone: string };
+  settings: { from: string; phone: string };
   cameraStatus: CameraStatus;
   onSettings?: () => void;
 };
@@ -96,10 +96,12 @@ export default function AutoAlertPanel({
   } = alerts;
 
   const latestReceipt = receipt ?? status.latest ?? null;
-  const setupComplete = Boolean(settings.appId.trim() && settings.externalId.trim() && settings.phone.trim());
+  const setupComplete = Boolean(settings.from.trim() && settings.phone.trim());
   const armed = status.armed;
   const configuredRecipientMatches = samePhone(settings.phone, status.recipient);
+  const configuredSenderMatches = samePhone(settings.from, status.sender);
   const needsRecipientUpdate = armed && Boolean(settings.phone) && Boolean(status.recipient) && !configuredRecipientMatches;
+  const needsSenderUpdate = armed && Boolean(settings.from) && Boolean(status.sender) && !configuredSenderMatches;
   const label = statusLabel(
     armed,
     cameraStatus,
@@ -208,15 +210,20 @@ export default function AutoAlertPanel({
 
         <aside className="auto-alert__setup">
           <div className="auto-alert__recipient">
-            <span className="auto-alert__section-label">SMS RECIPIENT</span>
-            <strong>{armed ? maskedPhone(status.recipient) : maskedPhone(settings.phone)}</strong>
-            <span>{armed ? "Currently armed on the server" : "Recipient set in Settings"}</span>
+            <span className="auto-alert__section-label">SMS ROUTING · TWILIO</span>
+            <strong>Sender {armed ? maskedPhone(status.sender) : maskedPhone(settings.from)}</strong>
+            <strong>Recipient {armed ? maskedPhone(status.recipient) : maskedPhone(settings.phone)}</strong>
+            <span>{armed ? "Currently armed on the server" : consent ? "Route covered by your arming consent" : "Configured in Settings"}</span>
           </div>
 
-          {needsRecipientUpdate && (
+          {(needsRecipientUpdate || needsSenderUpdate) && (
             <div className="auto-alert__notice is-warning" role="note">
-              <strong>Setup phone differs from the armed recipient.</strong>
-              <span>Automatic SMS still targets {maskedPhone(status.recipient)}. Disarm, then arm again to use the changed number.</span>
+              <strong>Twilio settings differ from the armed route.</strong>
+              <span>
+                {needsSenderUpdate && <>The armed sender is {maskedPhone(status.sender)}. </>}
+                {needsRecipientUpdate && <>The armed recipient is {maskedPhone(status.recipient)}. </>}
+                Disarm, save the updated settings, then arm again to use the changed route.
+              </span>
             </div>
           )}
 
@@ -249,7 +256,7 @@ export default function AutoAlertPanel({
               {!setupComplete && (
                 <div className="auto-alert__notice is-warning" role="note">
                   <strong>SMS setup is incomplete.</strong>
-                  <span>Add the required app, account, and phone settings before arming.</span>
+                  <span>Save a Twilio SMS sender and recipient in Settings before arming.</span>
                 </div>
               )}
               <label className="auto-alert__consent">
@@ -259,7 +266,7 @@ export default function AutoAlertPanel({
                   onChange={(event) => setConsent(event.target.checked)}
                   disabled={busy || sending || !setupComplete}
                 />
-                <span>I consent to automatic SMS alerts and possible service/carrier charges. Arming applies to this signed-in browser session.</span>
+                <span>I consent to automatic SMS alerts to {maskedPhone(settings.phone)} from Twilio sender {maskedPhone(settings.from)}, and possible service/carrier charges. Arming applies to this signed-in browser session.</span>
               </label>
               <button className="btn btn-primary auto-alert__action" type="button" onClick={arm} disabled={!canArm}>
                 {busy ? "Arming…" : sending ? "Request pending…" : "Arm automatic SMS"}

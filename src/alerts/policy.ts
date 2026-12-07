@@ -19,6 +19,7 @@ export type AutoReceipt = {
 export type AutoStatus = {
   armed: boolean;
   recipient?: string;
+  sender?: string;
   nextAllowedAt: number;
   latest?: AutoReceipt;
 };

@@ -21,3 +21,9 @@ Automatic SMS must distinguish provider queue acceptance from confirmed delivery
 **Why:** A timeout can occur after the provider accepts a message. Blind retries or a new incident ID can send duplicates and incur extra charges.
 
 **How to apply:** Treat ambiguous outcomes as unknown, retain the incident idempotency key and repeat limit, and never label a queued message as delivered. Before scaling to multiple server instances, replace local-only safety storage with a shared transactional store.
+
+Twilio SMS sending uses its direct server-side API, not the connected Twilio connector.
+
+**Why:** The connector's current documented transport cannot send Twilio's required form-encoded message body. Merely connecting it does not enable SMS sending.
+
+**How to apply:** Keep credentials on the server and use form-encoded message creation without automatic POST retries. Do not assume Twilio supports OneSignal's provider-side idempotency contract.

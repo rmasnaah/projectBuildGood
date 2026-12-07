@@ -31,18 +31,16 @@ test("pair validation rejects stale, duplicate, future, and too-close bursts", (
   assert.equal(validatePair(pair(now - 70_000), now), false);
   assert.equal(validatePair([], now), false);
 });
-test("automatic send uses the fixed approved message, alias, and incident idempotency key", async () => {
+test("automatic send uses the fixed approved message and saved route with the incident ID", async () => {
   const f = await fixture();
   try {
     const id = randomUUID();
-    const service = createAutoAlertService(f.file, async (url, init) => {
-      const body = JSON.parse(init.body);
-      assert.equal(url, "/notifications");
-      assert.equal(body.contents.en, AUTO_ALERT_MESSAGE);
-      assert.equal(body.target_channel, "sms");
-      assert.equal(body.idempotency_key, id);
-      assert.deepEqual(body.include_aliases, { external_id: ["owner"] });
-      return { response: { ok: true, status: 200 }, body: { id: "provider-message" } };
+    const service = createAutoAlertService(f.file, async (from, to, message, incidentId) => {
+      assert.equal(from, APP);
+      assert.equal(to, "owner");
+      assert.equal(message, AUTO_ALERT_MESSAGE);
+      assert.equal(incidentId, id);
+      return { status: "queued", messageId: "provider-message" };
     }, () => 100_000);
     const receipt = await service.trigger(APP, "owner", id, pair(100_000));
     assert.equal(receipt.status, "queued");
@@ -55,7 +53,7 @@ test("concurrent and repeated requests send once and survive service recreation"
   const f = await fixture();
   try {
     let calls = 0;
-    const proxy = async () => { calls++; return { response: { ok: true, status: 200 }, body: { id: "message" } }; };
+    const proxy = async () => { calls++; return { status: "queued" as const, messageId: "message" }; };
     const service = createAutoAlertService(f.file, proxy, () => 100_000);
     const id = randomUUID(), bursts = pair(100_000);
     await Promise.all([service.trigger(APP, "owner", id, bursts), service.trigger(APP, "owner", id, bursts)]);
@@ -70,7 +68,7 @@ test("a fresh pair can send after the five-minute limit, but a reused burst cann
   const f = await fixture();
   try {
     let now = 100_000, calls = 0;
-    const service = createAutoAlertService(f.file, async () => { calls++; return { response: { ok: true, status: 200 }, body: { id: "message" } }; }, () => now);
+    const service = createAutoAlertService(f.file, async () => { calls++; return { status: "queued", messageId: "message" }; }, () => now);
     const bursts = pair(now);
     await service.trigger(APP, "owner", randomUUID(), bursts);
     now += SMS_REPEAT_MS;
@@ -79,14 +77,14 @@ test("a fresh pair can send after the five-minute limit, but a reused burst cann
     assert.equal(calls, 2);
   } finally { await f.cleanup(); }
 });
-test("provider rejection and zero matched subscriptions never appear queued", async () => {
+test("failed and ambiguous provider results never appear queued", async () => {
   const f = await fixture();
   try {
-    for (const [status, ok] of [[400, false], [200, true]] as const) {
+    for (const status of ["failed", "unknown"] as const) {
       const service = createAutoAlertService(`${f.file}-${status}`, async () => ({
-        response: { ok, status }, body: {},
+        status, error: "Simulated provider failure",
       }), () => 100_000);
-      assert.equal((await service.trigger(APP, "owner", randomUUID(), pair(100_000))).status, "failed");
+      assert.equal((await service.trigger(APP, "owner", randomUUID(), pair(100_000))).status, status);
     }
   } finally { await f.cleanup(); }
 });
@@ -118,7 +116,7 @@ test("two live-style bursts trigger a request without any clip approval state", 
     let now = 100_000, calls = 0;
     const service = createAutoAlertService(f.file, async () => {
       calls++;
-      return { response: { ok: true, status: 200 }, body: { id: "queued-not-delivered" } };
+      return { status: "queued", messageId: "queued-not-delivered" };
     }, () => now);
     const tracker = createBurstTracker();
     tracker.update(2, now);
@@ -129,6 +127,18 @@ test("two live-style bursts trigger a request without any clip approval state", 
     assert.ok(validatePair(result.pair, now));
     const receipt = await service.trigger(APP, "owner", randomUUID(), result.pair);
     assert.equal(receipt.status, "queued");
+    assert.equal(calls, 1);
+  } finally { await f.cleanup(); }
+});
+test("changing Twilio sender cannot bypass the recipient's five-minute limit", async () => {
+  const f = await fixture();
+  try {
+    let calls = 0;
+    const service = createAutoAlertService(f.file, async () => {
+      calls++; return { status: "queued", messageId: "message" };
+    }, () => 100_000);
+    await service.trigger("sender-1", "same-recipient", randomUUID(), pair(100_000));
+    assert.equal((await service.trigger("sender-2", "same-recipient", randomUUID(), pair(100_000))).status, "suppressed");
     assert.equal(calls, 1);
   } finally { await f.cleanup(); }
 });

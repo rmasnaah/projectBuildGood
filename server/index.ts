@@ -5,15 +5,14 @@ import { fileURLToPath } from "node:url";
 import cookieSession from "cookie-session";
 import express, { type NextFunction, type Request, type Response as ExpressResponse } from "express";
 import { rateLimit } from "express-rate-limit";
-import { ReplitConnectors } from "@replit/connectors-sdk";
 import { createServer as createViteServer } from "vite";
 import { createAutoAlertService, validatePair } from "./auto-alerts";
+import { createEnvironmentTwilioClient, validPhone } from "./twilio";
 
 const app = express();
 const port = Number(process.env.PORT) || 5000;
 const isProduction = process.env.NODE_ENV === "production";
 const rootDir = path.dirname(fileURLToPath(import.meta.url));
-const connectors = new ReplitConnectors();
 const sessionSecret = process.env.SESSION_SECRET;
 
 if (!sessionSecret) {
@@ -59,7 +58,8 @@ const smsLimiter = rateLimit({
 type SessionRequest = Request & {
   session?: {
     owner?: boolean;
-    autoAlert?: { appId: string; externalId: string; recipient: string };
+    smsSetup?: { from: string; phone: string };
+    autoAlert?: { provider: "twilio"; from: string; phone: string; recipient: string };
   } | null;
 };
 
@@ -81,35 +81,9 @@ function safeString(value: unknown, maxLength: number): string | null {
   return trimmed.length > 0 && trimmed.length <= maxLength ? trimmed : null;
 }
 
-function validAppId(value: unknown): value is string {
-  return typeof value === "string" &&
-    /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(value);
-}
-
-function publicConnectorError(status: number, body: unknown): string {
-  const text = JSON.stringify(body).toLowerCase();
-  if (status === 401 || status === 403 || text.includes("app_id")) {
-    return "OneSignal could not use this app ID. Check that it belongs to the connected OneSignal account.";
-  }
-  if (status === 429) return "OneSignal is rate-limiting requests. Wait a moment and try again.";
-  if (status >= 500) return "OneSignal is temporarily unavailable. Try again shortly.";
-  return "OneSignal rejected the request. Check the app ID, phone number, and SMS subscription settings.";
-}
-
-type OneSignalOptions = {
-  method: "GET" | "POST";
-  headers?: Record<string, string>;
-  body?: string;
-};
-
-async function callOneSignal(pathname: string, init: OneSignalOptions): Promise<{ response: globalThis.Response; body: unknown }> {
-  const response = await connectors.proxy("onesignal", pathname, init);
-  const body = await response.json().catch(() => null);
-  return { response, body };
-}
-
+const twilio = createEnvironmentTwilioClient();
 const automaticAlerts = createAutoAlertService(
-  path.resolve(rootDir, "../.local/state/automatic-sms.json"), callOneSignal,
+  path.resolve(rootDir, "../.local/state/automatic-sms.json"), (from, to, message) => twilio.send(from, to, message),
 );
 
 app.get("/api/auth/status", (req, res) => {
@@ -149,97 +123,88 @@ app.post("/api/auth/logout", requireOwner, (req, res) => {
   res.json({ authenticated: false });
 });
 
-app.get("/api/onesignal/sms/auto/status", requireOwner, async (req, res) => {
-  const config = (req as SessionRequest).session?.autoAlert;
-  if (!config) { res.json({ armed: false, nextAllowedAt: 0 }); return; }
+app.get("/api/sms/setup", requireOwner, async (req, res) => {
+  if (!twilio.configured()) { res.json({ configured: false, senders: [], configurationError: twilio.configurationError() }); return; }
   try {
-    res.json({ armed: true, recipient: config.recipient, ...await automaticAlerts.status(config.appId, config.externalId) });
+    res.json({ configured: true, senders: await twilio.senders(), setup: (req as SessionRequest).session?.smsSetup });
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : "Could not check Twilio sender numbers." });
+  }
+});
+
+app.post("/api/sms/setup", requireOwner, smsLimiter, async (req, res) => {
+  const { from, phone, consent } = req.body ?? {};
+  if (!validPhone(from) || !validPhone(phone) || consent !== true) {
+    res.status(400).json({ error: "Enter a Twilio sender and consenting recipient in international format, starting with +." }); return;
+  }
+  try {
+    await twilio.verifySender(from);
+    const session = (req as SessionRequest).session!;
+    delete session.autoAlert;
+    session.smsSetup = { from, phone };
+    res.json({ saved: true, setup: session.smsSetup });
+  } catch (error) {
+    res.status(502).json({ error: error instanceof Error ? error.message : "Could not verify the Twilio sender. No settings were saved." });
+  }
+});
+
+app.get("/api/sms/auto/status", requireOwner, async (req, res) => {
+  const config = (req as SessionRequest).session?.autoAlert;
+  if (config?.provider !== "twilio") { res.json({ armed: false, nextAllowedAt: 0 }); return; }
+  try {
+    res.json({ armed: true, recipient: config.recipient, sender: `•••• ${config.from.slice(-4)}`, ...await automaticAlerts.status(config.from, config.phone) });
   } catch {
     res.status(503).json({ error: "Cannot read the automatic SMS safety ledger. Alerts cannot send until storage is available." });
   }
 });
 
-app.post("/api/onesignal/sms/auto/arm", requireOwner, smsLimiter, async (req, res) => {
-  const { appId, externalId, phone, consent } = req.body ?? {};
-  if (!validAppId(appId) || !safeString(externalId, 80) || !/^\+[1-9]\d{7,14}$/.test(phone ?? "") || consent !== true) {
-    res.status(400).json({ error: "Save your SMS subscription and consent to automatic messages before arming." }); return;
+app.post("/api/sms/auto/arm", requireOwner, smsLimiter, async (req, res) => {
+  const { from, phone, consent } = req.body ?? {};
+  const saved = (req as SessionRequest).session?.smsSetup;
+  if (!validPhone(from) || !validPhone(phone) || consent !== true || saved?.from !== from || saved?.phone !== phone) {
+    res.status(400).json({ error: "Save this Twilio sender and consenting recipient in Settings before arming." }); return;
   }
   try {
-    const { response, body } = await callOneSignal(`/apps/${appId}/users/by/external_id/${encodeURIComponent(externalId)}`, { method: "GET" });
-    if (!response.ok) {
-      res.status(502).json({ error: publicConnectorError(response.status, body) }); return;
-    }
-    const subscriptions = (body as { subscriptions?: { type?: string; token?: string; enabled?: boolean }[] } | null)?.subscriptions;
-    if (!Array.isArray(subscriptions) || !subscriptions.some((item) =>
-      item.type === "SMS" && item.token === phone && item.enabled === true)) {
-      res.status(409).json({ error: "No enabled SMS subscription matches this number. Save the SMS subscription first and verify SMS is enabled in OneSignal." }); return;
-    }
-    const safety = await automaticAlerts.status(appId, externalId);
-    const config = { appId, externalId, recipient: `•••• ${phone.slice(-4)}` };
+    await twilio.verifySender(from);
+    const safety = await automaticAlerts.status(from, phone);
+    const config = { provider: "twilio" as const, from, phone, recipient: `•••• ${phone.slice(-4)}` };
     (req as SessionRequest).session!.autoAlert = config;
-    res.json({ armed: true, recipient: config.recipient, ...safety });
-  } catch {
-    res.status(503).json({ error: "Could not verify SMS readiness or safety storage. Automatic SMS was not armed." });
+    res.json({ armed: true, recipient: config.recipient, sender: `•••• ${from.slice(-4)}`, ...safety });
+  } catch (error) {
+    res.status(503).json({ error: error instanceof Error ? error.message : "Could not verify Twilio readiness or safety storage. Automatic SMS was not armed." });
   }
 });
 
-app.post("/api/onesignal/sms/auto/disarm", requireOwner, (req, res) => {
+app.post("/api/sms/auto/disarm", requireOwner, (req, res) => {
   delete (req as SessionRequest).session!.autoAlert;
   res.json({ armed: false, nextAllowedAt: 0 });
 });
 
-app.post("/api/onesignal/sms/auto/trigger", requireOwner, smsLimiter, async (req, res) => {
+app.post("/api/sms/auto/trigger", requireOwner, smsLimiter, async (req, res) => {
   const config = (req as SessionRequest).session?.autoAlert;
-  if (!config) { res.status(409).json({ error: "Automatic SMS is not armed. Arm it in the monitor or Settings." }); return; }
+  if (config?.provider !== "twilio") { res.status(409).json({ error: "Automatic SMS is not armed for Twilio. Save the Twilio setup and arm it in Settings." }); return; }
   const { incidentId, bursts } = req.body ?? {};
   if (typeof incidentId !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(incidentId) ||
     !validatePair(bursts, Date.now())) {
     res.status(400).json({ error: "Expected two distinct recent movement bursts, separated by at least one second and no more than 30 seconds." }); return;
   }
   try {
-    res.json(await automaticAlerts.trigger(config.appId, config.externalId, incidentId, bursts));
+    res.json(await automaticAlerts.trigger(config.from, config.phone, incidentId, bursts));
   } catch {
     res.status(503).json({ error: "Automatic SMS safety storage failed. Provider outcome may be unknown; do not assume delivery or retry with a new incident." });
   }
 });
 
-app.post("/api/onesignal/sms/subscribe", requireOwner, async (req, res) => {
-  const { appId, externalId, phone, consent } = req.body ?? {};
-  if (!validAppId(appId) || !safeString(externalId, 80) || !/^\+[1-9]\d{7,14}$/.test(phone ?? "")) {
-    res.status(400).json({ error: "Enter a valid OneSignal App ID, owner ID, and phone number in E.164 format." });
-    return;
-  }
-  if (consent !== true) {
-    res.status(400).json({ error: "Confirm that this number agrees to receive security SMS alerts." });
-    return;
-  }
-
-  try {
-    const { response, body } = await callOneSignal(`/apps/${appId}/users`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        identity: { external_id: externalId },
-        subscriptions: [{ type: "SMS", token: phone, enabled: true }],
-      }),
-    });
-    if (!response.ok) {
-      res.status(502).json({ error: publicConnectorError(response.status, body) });
-      return;
-    }
-    res.json({ subscribed: true });
-  } catch (error) {
-    console.error("OneSignal SMS subscription failed:", error instanceof Error ? error.message : "unknown error");
-    res.status(503).json({ error: "The OneSignal connection is unavailable. Try again later." });
-  }
-});
-
-app.post("/api/onesignal/sms/send", requireOwner, smsLimiter, async (req, res) => {
-  const { appId, externalId, message, confirmed } = req.body ?? {};
+app.post("/api/sms/send", requireOwner, smsLimiter, async (req, res) => {
+  const { message, confirmed, from, phone } = req.body ?? {};
+  const setup = (req as SessionRequest).session?.smsSetup;
   const content = safeString(message, 320);
-  if (!validAppId(appId) || !safeString(externalId, 80) || !content) {
-    res.status(400).json({ error: "The SMS request is missing valid recipient or message details." });
+  if (!setup || !content) {
+    res.status(400).json({ error: "Save a Twilio sender and recipient in Settings before sending a message." });
     return;
+  }
+  if (setup.from !== from || setup.phone !== phone) {
+    res.status(409).json({ error: "The saved SMS recipient or sender changed. Refresh Settings and review the message again." }); return;
   }
   if (confirmed !== true) {
     res.status(400).json({ error: "Owner approval is required before an SMS can be sent." });
@@ -247,30 +212,14 @@ app.post("/api/onesignal/sms/send", requireOwner, smsLimiter, async (req, res) =
   }
 
   try {
-    const { response, body } = await callOneSignal("/notifications", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        app_id: appId,
-        include_aliases: { external_id: [externalId] },
-        target_channel: "sms",
-        contents: { en: content },
-        idempotency_key: crypto.randomUUID(),
-      }),
-    });
-    if (!response.ok) {
-      res.status(502).json({ error: publicConnectorError(response.status, body) });
-      return;
+    await twilio.verifySender(setup.from);
+    const result = await twilio.send(setup.from, setup.phone, content);
+    if (result.status !== "queued") {
+      res.status(502).json({ error: result.error || "Twilio did not confirm queue acceptance." }); return;
     }
-    const result = body as { id?: string } | null;
-    if (!result?.id) {
-      res.status(409).json({ error: "OneSignal accepted the request but created no message. Confirm the SMS subscription is active." });
-      return;
-    }
-    res.json({ sent: true, messageId: result.id });
-  } catch (error) {
-    console.error("OneSignal SMS send failed:", error instanceof Error ? error.message : "unknown error");
-    res.status(503).json({ error: "The OneSignal connection is unavailable. No SMS was sent." });
+    res.json({ queued: true, messageId: result.messageId });
+  } catch {
+    res.status(503).json({ error: "Could not confirm the Twilio SMS request. Do not assume delivery or retry automatically." });
   }
 });
 

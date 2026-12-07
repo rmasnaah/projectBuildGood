@@ -7,17 +7,22 @@ export type AuthStatus = {
 };
 
 export type SmsSetupInput = {
-  appId: string;
-  externalId: string;
+  from: string;
   phone: string;
   consent: boolean;
 };
 
 export type ReviewedAlertInput = {
-  appId: string;
-  externalId: string;
+  from: string;
+  phone: string;
   message: string;
   confirmed: true;
+};
+export type SmsReadiness = {
+  configured: boolean;
+  configurationError?: string;
+  senders: { phoneNumber: string; friendlyName: string }[];
+  setup?: { from: string; phone: string };
 };
 
 async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
@@ -35,11 +40,11 @@ async function apiRequest<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const autoAlertApi = {
-  status: () => apiRequest<AutoStatus>("/api/onesignal/sms/auto/status"),
-  arm: (input: SmsSetupInput) => apiRequest<AutoStatus>("/api/onesignal/sms/auto/arm", { method: "POST", body: JSON.stringify(input), signal: AbortSignal.timeout(20_000) }),
-  disarm: () => apiRequest<AutoStatus>("/api/onesignal/sms/auto/disarm", { method: "POST" }),
+  status: () => apiRequest<AutoStatus>("/api/sms/auto/status"),
+  arm: (input: SmsSetupInput) => apiRequest<AutoStatus>("/api/sms/auto/arm", { method: "POST", body: JSON.stringify(input), signal: AbortSignal.timeout(20_000) }),
+  disarm: () => apiRequest<AutoStatus>("/api/sms/auto/disarm", { method: "POST" }),
   trigger: (input: { incidentId: string; bursts: BurstPair }) =>
-    apiRequest<AutoReceipt>("/api/onesignal/sms/auto/trigger", { method: "POST", body: JSON.stringify(input), signal: AbortSignal.timeout(20_000) }),
+    apiRequest<AutoReceipt>("/api/sms/auto/trigger", { method: "POST", body: JSON.stringify(input), signal: AbortSignal.timeout(20_000) }),
 };
 
 export function useAuthState() {
@@ -83,17 +88,27 @@ export function useAuthState() {
   return { status, loading, error, refresh, login, logout };
 }
 
-export function useSmsSetup() {
+export function useSmsSetup(authenticated: boolean) {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
-  const subscribe = useCallback(async (input: SmsSetupInput) => {
+  const [readiness, setReadiness] = useState<SmsReadiness | null>(null);
+  const refresh = useCallback(async () => {
+    setLoading(true); setError(null);
+    try { setReadiness(await apiRequest<SmsReadiness>("/api/sms/setup")); }
+    catch (err) { setError(err instanceof Error ? err.message : "Could not check Twilio."); }
+    finally { setLoading(false); }
+  }, []);
+  useEffect(() => { if (authenticated) void refresh(); else setReadiness(null); }, [authenticated, refresh]);
+  const save = useCallback(async (input: SmsSetupInput) => {
     setLoading(true);
     setError(null);
     try {
-      return await apiRequest<{ subscribed: true }>("/api/onesignal/sms/subscribe", {
+      const result = await apiRequest<{ saved: true; setup: { from: string; phone: string } }>("/api/sms/setup", {
         method: "POST",
         body: JSON.stringify(input),
       });
+      setReadiness((old) => ({ configured: true, senders: old?.senders ?? [], setup: result.setup }));
+      return result;
     } catch (requestError) {
       const message = requestError instanceof Error ? requestError.message : "Could not configure SMS alerts.";
       setError(message);
@@ -103,7 +118,7 @@ export function useSmsSetup() {
     }
   }, []);
 
-  return { subscribe, loading, error };
+  return { save, refresh, readiness, loading, error };
 }
 
 export function useReviewedAlert() {
@@ -113,7 +128,7 @@ export function useReviewedAlert() {
     setLoading(true);
     setError(null);
     try {
-      return await apiRequest<{ sent: true; messageId: string }>("/api/onesignal/sms/send", {
+      return await apiRequest<{ queued: true; messageId: string }>("/api/sms/send", {
         method: "POST",
         body: JSON.stringify(input),
       });
