@@ -7,11 +7,15 @@ import {
   Play, Plus, Radio, RefreshCw, Shield, ShieldCheck, Siren, Smartphone,
   Sparkles, Square, Trash2, UserRound, Video, X, Zap,
 } from "lucide-react";
-import { useAuthState, useReviewedAlert, useSmsSetup } from "./api";
-import type { SecurityEvent, CameraStatus } from "./types";
+import { useAuthState, useReviewedAlert, useSmsSetup, visionApi } from "./api";
+import type { AiCheck, SecurityEvent, CameraStatus } from "./types";
 import EvaluationPage from "./evaluation/EvaluationPage";
 import { createMovementDetector, jointPositions, MOVEMENT_RULE } from "./evaluation/movement";
 import { useLiveAlerts } from "./alerts/useLiveAlerts";
+import { createPrivacyCompositor } from "./privacy/composite";
+import { useRawEvidence } from "./privacy/useRawEvidence";
+import { createMaskedFrameRing } from "./privacy/masked-frames";
+import { EvidenceUnlockModal, EvidenceVaultCard } from "./privacy/EvidenceVault";
 import AutoAlertPanel from "./alerts/AutoAlertPanel";
 import TwilioSetupCard from "./alerts/TwilioSetupCard";
 import { TRIAL_MESSAGE_PREVIEW, TRIAL_TEMPLATE, type SmsSettings } from "./alerts/sms";
@@ -72,6 +76,9 @@ export default function App() {
   const alert = useReviewedAlert();
   const liveAlerts = useLiveAlerts(Boolean(auth.status?.authenticated));
   const { observe: observeMovement, reset: resetLiveAlerts } = liveAlerts;
+  const rawEvidence = useRawEvidence();
+  const { start: startRawEvidence, stop: stopRawEvidence, flag: flagRawEvidence } = rawEvidence;
+  const [evidenceIncident, setEvidenceIncident] = useState<string | null>(null);
   const eventsRef = useRef(events);
   const [cameraStatus, setCameraStatus] = useState<CameraStatus>("idle");
   const [cameraError, setCameraError] = useState("");
@@ -87,6 +94,8 @@ export default function App() {
   const videoRef = useRef<HTMLVideoElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamRef = useRef<MediaStream | null>(null);
+  /** Composited privacy frames (room downsampled, people erased). The only stream ever recorded. */
+  const privacyStreamRef = useRef<MediaStream | null>(null);
   const landmarkerRef = useRef<PoseLandmarker | null>(null);
   const rafRef = useRef<number>(0);
   const videoFrameRef = useRef<number | null>(null);
@@ -96,6 +105,8 @@ export default function App() {
   const startRecorderRef = useRef<(stream: MediaStream) => void>(() => undefined);
   const memoryClipsRef = useRef<Map<string, Blob>>(new Map());
   const lastScoreUpdateRef = useRef(0);
+  /** Last ~3 s of face-masked frames, in memory only, for the second check. */
+  const maskedFramesRef = useRef<ReturnType<typeof createMaskedFrameRing> | null>(null);
   const [smsForm, setSmsForm] = useState<SmsSettings>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem("ai-guard.twilio.settings.v1") || "{}") as Partial<SmsSettings>;
@@ -118,7 +129,7 @@ export default function App() {
     setEvents(next);
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(next)); } catch { setToast("Local storage is unavailable; event changes could not be saved."); }
   }, []);
-  const addEvent = useCallback((input: Pick<SecurityEvent, "kind" | "title" | "detail" | "movementScore" | "detectorRule" | "burstId" | "burstOrdinal" | "speed">, clip?: Blob) => {
+  const addEvent = useCallback((input: Pick<SecurityEvent, "kind" | "title" | "detail" | "movementScore" | "detectorRule" | "burstId" | "burstOrdinal" | "speed" | "evidenceId">, clip?: Blob) => {
     const id = crypto.randomUUID();
     const event: SecurityEvent = { ...input, id, createdAt: new Date().toISOString(), status: "pending" };
     if (clip) memoryClipsRef.current.set(id, clip);
@@ -132,6 +143,18 @@ export default function App() {
     saveEvents(eventsRef.current.map((event) => event.burstId && receipt.burstIds.includes(event.burstId) ?
       { ...event, smsStatus: receipt.status, smsError: receipt.error, smsMessageId: receipt.messageId, smsMode: receipt.mode } : event));
   }, [liveAlerts.receipt, saveEvents]);
+  const setAiCheck = useCallback((eventId: string, aiCheck: AiCheck) => {
+    saveEvents(eventsRef.current.map((event) => event.id === eventId ? { ...event, aiCheck } : event));
+  }, [saveEvents]);
+  /** Second check. Runs after the event (and any SMS) is already under way; it never blocks or cancels them. */
+  const runAiCheck = useCallback((eventId: string, frames: string[]) => {
+    if (!frames.length) { setAiCheck(eventId, { status: "no-frames", error: "No face-masked frames were available (no person located, or a head could not be masked)." }); return; }
+    setAiCheck(eventId, { status: "pending" });
+    void visionApi.check({ checkId: crypto.randomUUID(), frames }).then((r) => setAiCheck(eventId, {
+      status: r.status, model: r.model, elapsedMs: r.elapsedMs, error: r.error, followUp: r.followUp,
+      ...(r.result ? { signals: Object.entries(r.result.signals).filter(([, on]) => on).map(([s]) => s), objectsInHands: r.result.objectsInHands, description: r.result.description, confidence: r.result.confidence } : {}),
+    })).catch((err) => setAiCheck(eventId, { status: /GEMINI_API_KEY/.test(String(err?.message)) ? "off" : "error", error: err instanceof Error ? err.message : "Second check failed." }));
+  }, [setAiCheck]);
   const counts = useMemo(() => ({
     total: events.length,
     pending: events.filter((event) => event.status === "pending").length,
@@ -155,6 +178,9 @@ export default function App() {
 
   const stopCamera = useCallback(() => {
     resetLiveAlerts();
+    stopRawEvidence();
+    maskedFramesRef.current?.clear();
+    maskedFramesRef.current = null;
     cancelAnimationFrame(rafRef.current);
     if (videoFrameRef.current !== null) videoRef.current?.cancelVideoFrameCallback(videoFrameRef.current);
     videoFrameRef.current = null;
@@ -167,6 +193,8 @@ export default function App() {
     recorderRef.current?.stop();
     recorderRef.current = null;
     activeStream?.getTracks().forEach((track) => track.stop());
+    privacyStreamRef.current?.getTracks().forEach((track) => track.stop());
+    privacyStreamRef.current = null;
     clipChunksRef.current = [];
     memoryClipsRef.current.clear();
     setCameraStatus("idle");
@@ -174,17 +202,19 @@ export default function App() {
     setShowRawView(false);
     const canvas = canvasRef.current;
     if (canvas) canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
-  }, [resetLiveAlerts]);
+  }, [resetLiveAlerts, stopRawEvidence]);
 
   useEffect(() => {
     if (auth.status && !auth.status.authenticated) stopCamera();
   }, [auth.status?.authenticated, stopCamera]);
 
   startRecorderRef.current = (activeStream) => {
-    if (streamRef.current !== activeStream || !("MediaRecorder" in window)) return;
+    const privacyStream = privacyStreamRef.current;
+    if (streamRef.current !== activeStream || !privacyStream || !("MediaRecorder" in window)) return;
     try {
       const segmentChunks: Blob[] = [];
-      const recorder = new MediaRecorder(activeStream);
+      // Record the composited privacy canvas, never the raw camera stream.
+      const recorder = new MediaRecorder(privacyStream);
       recorder.ondataavailable = (event) => {
         if (event.data.size) segmentChunks.push(event.data);
       };
@@ -229,19 +259,29 @@ export default function App() {
           baseOptions: { modelAssetPath, delegate: "GPU" },
           runningMode: "VIDEO",
           numPoses: 1,
+          outputSegmentationMasks: true,
         });
       } catch {
         landmarker = await PoseLandmarker.createFromOptions(vision, {
           baseOptions: { modelAssetPath, delegate: "CPU" },
           runningMode: "VIDEO",
           numPoses: 1,
+          outputSegmentationMasks: true,
         });
       }
       landmarkerRef.current = landmarker;
+      const privacyCanvas = canvasRef.current;
+      if (!privacyCanvas || typeof privacyCanvas.captureStream !== "function") throw new Error("This browser cannot build the privacy view needed for clip recording.");
+      privacyCanvas.width = video.videoWidth; privacyCanvas.height = video.videoHeight;
+      const compositor = createPrivacyCompositor(privacyCanvas);
+      maskedFramesRef.current = createMaskedFrameRing();
+      privacyStreamRef.current = privacyCanvas.captureStream(15);
       const detector = createMovementDetector();
       let lastVideoTime = -Infinity;
       setCameraStatus("monitoring");
       startRecorderRef.current(stream);
+      // Break-glass: raw video is buffered in memory and only saved (encrypted) around a flag. No-op without a vault.
+      startRawEvidence(stream);
       const scheduleFrame = () => {
         if (typeof video.requestVideoFrameCallback === "function") {
           videoFrameRef.current = video.requestVideoFrameCallback((_now, metadata) => render(metadata.mediaTime * 1000));
@@ -252,31 +292,20 @@ export default function App() {
       };
       const render = (timeMs: number) => {
         const canvas = canvasRef.current;
-        const ctx = canvas?.getContext("2d");
-        if (!canvas || !ctx || !videoRef.current || !landmarkerRef.current) return;
+        if (!canvas || !videoRef.current || !landmarkerRef.current) return;
         const videoEl = videoRef.current;
         // Prefer actual presented-frame media timestamps over animation cadence.
         if (videoEl.readyState >= 2 && timeMs !== lastVideoTime) {
           lastVideoTime = timeMs;
-          if (canvas.width !== videoEl.videoWidth) { canvas.width = videoEl.videoWidth; canvas.height = videoEl.videoHeight; }
-          ctx.clearRect(0, 0, canvas.width, canvas.height);
           try {
             const result = landmarkerRef.current.detectForVideo(videoEl, performance.now());
+            try {
+              const masks = (result.segmentationMasks ?? []).map((m) => ({ confidence: m.getAsFloat32Array(), width: m.width, height: m.height }));
+              compositor.draw(videoEl, masks, result.landmarks ?? []);
+              if (result.landmarks?.length) maskedFramesRef.current?.capture(videoEl, result.landmarks, performance.now());
+            } finally { result.close(); }
             const landmarks = result.landmarks?.[0];
             if (landmarks?.length) {
-              const links: [number, number][] = [[11,12],[11,13],[13,15],[12,14],[14,16],[11,23],[12,24],[23,24],[23,25],[25,27],[24,26],[26,28]];
-              ctx.lineWidth = Math.max(2, canvas.width * .004);
-              ctx.strokeStyle = "#c9e486";
-              for (const [a,b] of links) {
-                const first = landmarks[a], second = landmarks[b];
-                if (first.visibility !== undefined && first.visibility < .35 || second.visibility !== undefined && second.visibility < .35) continue;
-                ctx.beginPath(); ctx.moveTo(first.x * canvas.width, first.y * canvas.height); ctx.lineTo(second.x * canvas.width, second.y * canvas.height); ctx.stroke();
-              }
-              ctx.fillStyle = "#e5f4b5";
-              for (const point of landmarks) {
-                if (point.visibility !== undefined && point.visibility < .35) continue;
-                ctx.beginPath(); ctx.arc(point.x * canvas.width, point.y * canvas.height, Math.max(2, canvas.width * .006), 0, Math.PI * 2); ctx.fill();
-              }
               const active = jointPositions(landmarks);
               const reading = detector.update(active, timeMs);
               if (reading) {
@@ -287,17 +316,23 @@ export default function App() {
                 const burst = observeMovement(reading.speed, Date.now());
                 if (burst) {
                   const clip = clipChunksRef.current.at(-1);
-                  addEvent({
+                  const evidenceId = flagRawEvidence() ?? undefined;
+                  const maskedFrames = maskedFramesRef.current?.take() ?? [];
+                  const flagged = addEvent({
                     kind: "possible-activity", title: `Movement burst ${burst.ordinal} of 2`,
                     detail: `Upper-body/hip pose speed ${reading.speed.toFixed(2)} crossed the 1.05 normalized-units/second threshold. ${burst.ordinal === 2 ? "Two distinct bursts occurred within 30 seconds." : "Waiting for a second distinct burst within 30 seconds."} This is not confirmed forced entry.`,
                     movementScore: reading.score, speed: reading.speed,
                     burstId: burst.id, burstOrdinal: burst.ordinal,
                     detectorRule: `${MOVEMENT_RULE}; live-burst-quiet1s-window30s`,
+                    evidenceId,
                   }, clip);
+                  runAiCheck(flagged.id, maskedFrames);
                 }
               } else { observeMovement(null, Date.now()); setMovementScore(null); }
             } else { detector.update(null, timeMs); observeMovement(null, Date.now()); setMovementScore(null); }
           } catch {
+            // Inference failed: still draw the downsampled room so the recorded stream never falls back to raw pixels.
+            try { compositor.draw(videoEl, [], []); } catch { compositor.clear(); }
             detector.update(null, timeMs);
             observeMovement(null, Date.now());
             setMovementScore(null);
@@ -307,6 +342,7 @@ export default function App() {
       };
       scheduleFrame();
     } catch (error) {
+      stopRawEvidence();
       const activeStream = streamRef.current;
       streamRef.current = null;
       if (recorderTimerRef.current !== null) window.clearTimeout(recorderTimerRef.current);
@@ -314,6 +350,8 @@ export default function App() {
       recorderRef.current?.stop();
       recorderRef.current = null;
       activeStream?.getTracks().forEach((track) => track.stop());
+      privacyStreamRef.current?.getTracks().forEach((track) => track.stop());
+      privacyStreamRef.current = null;
       clipChunksRef.current = [];
       memoryClipsRef.current.clear();
       landmarkerRef.current?.close();
@@ -321,7 +359,7 @@ export default function App() {
       setCameraStatus("error");
       setCameraError(error instanceof Error ? error.message : "Camera or pose model could not be started.");
     }
-  }, [addEvent, observeMovement, resetLiveAlerts]);
+  }, [addEvent, observeMovement, resetLiveAlerts, startRawEvidence, stopRawEvidence, flagRawEvidence, runAiCheck]);
 
   useEffect(() => () => {
     cancelAnimationFrame(rafRef.current);
@@ -332,6 +370,7 @@ export default function App() {
     if (recorderTimerRef.current !== null) window.clearTimeout(recorderTimerRef.current);
     recorderRef.current?.stop();
     activeStream?.getTracks().forEach((track) => track.stop());
+    privacyStreamRef.current?.getTracks().forEach((track) => track.stop());
     landmarkerRef.current?.close();
     memoryClipsRef.current.clear();
     clipChunksRef.current = [];
@@ -449,7 +488,7 @@ export default function App() {
             <div className="panel-head"><div className="panel-title"><Camera/> FRONT CAMERA <span className="tag">{cameraStatus === "monitoring" ? "ACTIVE" : cameraStatus === "starting" ? "STARTING" : "STANDBY"}</span></div><span className="mono" style={{fontSize:9,color:"var(--muted)"}}>CAM 01 · THIS DEVICE</span></div>
             <div className="camera-window">
               <video ref={videoRef} className="camera-source" muted playsInline aria-hidden="true" style={{display:cameraStatus === "monitoring" && showRawView ? "block" : "none"}} />
-              <canvas ref={canvasRef} className="camera-canvas" aria-label="Local pose stick-figure visualization" style={{display:showRawView ? "none" : "block"}} />
+              <canvas ref={canvasRef} className="camera-canvas" aria-label="Local privacy view: blurred room, people replaced by silhouettes and stick figures" style={{display:showRawView ? "none" : "block"}} />
               {cameraStatus !== "monitoring" && <div className="camera-empty">
                 <div className="camera-icon">{cameraStatus === "error" ? <AlertTriangle/> : <Camera/>}</div>
                 <h2>{cameraStatus === "starting" ? "Preparing local monitor" : cameraStatus === "error" ? "Camera could not start" : "Camera is off"}</h2>
@@ -458,7 +497,7 @@ export default function App() {
               </div>}
               {cameraStatus === "monitoring" && <><div className="camera-overlay-label"><span className="pulse-dot"/> LOCAL POSE VIEW</div><div className="camera-overlay-right">NO RAW IMAGE DISPLAYED</div></>}
             </div>
-            <div className="camera-caption"><span><strong>{showRawView ? "Raw camera view" : "Privacy view"}</strong> · {showRawView ? "Visible on this device only" : "Stick figure only, processed on-device"}</span><button className="text-link" type="button" disabled={cameraStatus !== "monitoring"} onClick={() => {
+            <div className="camera-caption"><span><strong>{showRawView ? "Raw camera view" : "Privacy view"}</strong> · {showRawView ? "Visible on this device only" : "Room blurred, people erased to silhouettes, processed on-device"}</span><button className="text-link" type="button" disabled={cameraStatus !== "monitoring"} onClick={() => {
               if (showRawView) setShowRawView(false);
               else if (confirm("Show the raw camera feed on this device? It stays in this browser and is not uploaded.")) setShowRawView(true);
             }}>{showRawView ? "Return to privacy view" : "Reveal raw view"}</button></div>
@@ -475,14 +514,14 @@ export default function App() {
           <Metric title="Approved clips" value={String(events.filter(e=>e.clipKey).length)} detail="Saved locally in this browser"/>
         </div>
         <div className="section-row"><h2>Recent activity</h2><a className="text-link" href="/events" onClick={(e)=>{e.preventDefault();navigate("/events");}}>Review event log <ChevronRight size={13}/></a></div>
-        <div className="panel">{events.length ? <EventList events={events.slice().sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,4)} onApprove={approveEvent} onDismiss={dismissEvent} onSms={setSmsEvent} onOpenClip={openLocalClip}/> : <Empty icon={<ShieldCheck/>} title="All clear, for now" text="No review candidates have been recorded on this device."/>}</div>
+        <div className="panel">{events.length ? <EventList events={events.slice().sort((a,b)=>b.createdAt.localeCompare(a.createdAt)).slice(0,4)} onApprove={approveEvent} onDismiss={dismissEvent} onSms={setSmsEvent} onOpenClip={openLocalClip} onOpenEvidence={setEvidenceIncident}/> : <Empty icon={<ShieldCheck/>} title="All clear, for now" text="No review candidates have been recorded on this device."/>}</div>
         <div className="disclaimer"><strong>Prototype limits.</strong> Activity cues are experimental, not recognized kicks or door-handle attempts. Once armed, two distinct bursts within 30 seconds trigger automatic SMS, limited to one attempt every five minutes. Clip saving still needs approval. Monitoring pauses off this page or when the tab closes or sleeps. No emergency calls are made.</div>
       </section>}
 
       {route === "/events" && <section className="page events-page">
         <div className="page-heading"><div><div className="eyebrow">ON THIS DEVICE</div><h1>Event review</h1><p className="lede">Review the metadata locally. Nothing here is a confirmed incident.</p></div><button className="btn btn-primary" onClick={()=>setCandidateModal(true)}><Plus/> Add manual review</button></div>
         <div className="toolbar" style={{marginBottom:14}}>{["all","pending","approved","dismissed"].map(item=><button key={item} className={`filter-btn ${filter===item?"selected":""}`} onClick={()=>setFilter(item)}>{item === "all" ? `All · ${events.length}` : `${item[0].toUpperCase()+item.slice(1)} · ${events.filter(e=>e.status===item).length}`}</button>)}</div>
-        <div className="panel">{visibleEvents.length ? <EventList events={visibleEvents} onApprove={approveEvent} onDismiss={dismissEvent} onSms={setSmsEvent} onOpenClip={openLocalClip}/> : <Empty icon={<Activity/>} title={filter==="all"?"No events stored yet":`No ${filter} events`} text={filter==="all"?"Possible activity appears here for your review. You can also add a manual review entry.":"Try another filter to see locally stored event metadata."}/>}</div>
+        <div className="panel">{visibleEvents.length ? <EventList events={visibleEvents} onApprove={approveEvent} onDismiss={dismissEvent} onSms={setSmsEvent} onOpenClip={openLocalClip} onOpenEvidence={setEvidenceIncident}/> : <Empty icon={<Activity/>} title={filter==="all"?"No events stored yet":`No ${filter} events`} text={filter==="all"?"Possible activity appears here for your review. You can also add a manual review entry.":"Try another filter to see locally stored event metadata."}/>}</div>
         <div className="disclaimer"><strong>Review, not a verdict.</strong> Pose/movement logic only creates a possible-activity candidate. It cannot establish forced entry, identify objects or people, or infer intent.</div>
       </section>}
 
@@ -503,6 +542,7 @@ export default function App() {
         <AutoAlertPanel alerts={liveAlerts} settings={smsForm} cameraStatus={cameraStatus} />
         <div className="settings-grid">
           <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><Fingerprint/> PRIVACY & CAMERA</div><p>Browser-only processing is the default. Camera access is granted only after you press start.</p><div className="setting-row"><div><strong>Camera permission</strong><span>{cameraStatus==="monitoring"?"Camera active in this browser":cameraStatus==="error"?"Camera could not start":"Not requested until you start monitoring"}</span></div><span className="tag">{cameraStatus==="monitoring"?"ACTIVE":"LOCAL"}</span></div><div className="setting-row"><div><strong>Pose processing</strong><span>MediaPipe model runs inside this browser session.</span></div><span className="tag">ON DEVICE</span></div><div className="setting-row"><div><strong>Unapproved clips</strong><span>Held in memory only; discarded when monitoring ends.</span></div><span className="tag">MEMORY</span></div><div className="setting-row"><div><strong>Approved clips</strong><span>Saved in this browser's IndexedDB only.</span></div><button className="btn btn-danger btn-small" onClick={()=>void clearSavedClips()}><Trash2/> Delete clips</button></div><div className="setting-row"><div><strong>Event metadata</strong><span>Stored in this browser's localStorage.</span></div><button className="btn btn-danger btn-small" onClick={()=>{if(confirm("Delete all locally stored event metadata? Saved clips are not deleted.")){memoryClipsRef.current.clear();saveEvents([]);setToast("Local event metadata deleted.");}}}><Trash2/> Clear events</button></div></section>
+          <EvidenceVaultCard evidence={rawEvidence} cameraActive={cameraStatus === "monitoring"} />
           <TwilioSetupCard settings={smsForm} onChange={setSmsForm} onSave={saveSmsSetup} consent={smsConsent} onConsent={setSmsConsent} setup={sms} />
           <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><Radio/> CAMERA CONNECTION</div><p>Camera-side audio is intentionally not simulated.</p><div className="setting-row"><div><strong>Intercom / talk-through</strong><span>Unavailable until a compatible camera-side speaker is paired.</span></div><span className="tag">UNAVAILABLE</span></div><div className="notice info">AI Guard does not access a microphone or transmit audio.</div></section>
           <section className="panel settings-card"><div className="panel-title" style={{marginBottom:8}}><ShieldCheck/> OWNER ACCESS</div><p>Local camera monitoring remains private to this browser. Twilio actions use the owner-protected server; Twilio credentials never reach the browser.</p><div className="setting-row"><div><strong>Owner status</strong><span>{auth.status?.authenticated?"Signed in":"Not signed in"}</span></div>{auth.status?.authenticated?<span className="tag approved">VERIFIED</span>:<button className="btn btn-light btn-small" onClick={()=>navigate("/")}>Sign in</button>}</div>{auth.error && <div className="notice error">{auth.error} <button className="text-link" onClick={()=>void auth.refresh()}>Retry</button></div>}</section>
@@ -529,6 +569,7 @@ export default function App() {
           <button className="btn btn-primary" disabled={alert.loading||!sms.readiness?.setup} onClick={()=>void approvedSms()}>{alert.loading?"Sending…":sms.readiness?.setup?.mode === "trial" ? "Confirm and send trial preset" : "Confirm and send SMS"}</button></div>
       </section></div>}
     {viewingClip && <div className="modal-backdrop" role="presentation" onMouseDown={e=>{if(e.target===e.currentTarget)closeClip();}}><section className="modal" role="dialog" aria-modal="true" aria-labelledby="clip-title"><div className="modal-head"><div><h2 id="clip-title">Approved local clip</h2><p>This clip is stored in this browser only.</p></div><button className="icon-btn" aria-label="Close clip" onClick={closeClip}><X/></button></div><video controls autoPlay src={clipUrl} style={{width:"100%",borderRadius:7,background:"#173c38"}}/><div className="modal-actions"><a className="btn btn-light" href={clipUrl} download={`ai-guard-${viewingClip}.webm`}><ArrowDownToLine/> Download local copy</a><button className="btn btn-quiet" onClick={closeClip}>Close</button></div></section></div>}
+    {evidenceIncident && <EvidenceUnlockModal evidence={rawEvidence} incidentId={evidenceIncident} onClose={()=>setEvidenceIncident(null)} />}
     {toast&&<div role="status" aria-live="polite" style={{position:"fixed",right:18,bottom:85,zIndex:30,background:"var(--forest-deep)",color:"#fff",padding:"12px 16px",borderRadius:7,fontSize:11,boxShadow:"0 8px 24px #173c3833"}}>{toast}</div>}
   </div>;
 }
@@ -542,10 +583,17 @@ function Metric({title,value,detail}:{title:string;value:string;detail:string}) 
 function Empty({icon,title,text}:{icon:React.ReactNode;title:string;text:string}) {
   return <div className="empty-state"><div className="empty-icon">{icon}</div><strong>{title}</strong><p>{text}</p></div>;
 }
-function EventList({events,onApprove,onDismiss,onSms,onOpenClip}:{events:SecurityEvent[];onApprove:(event:SecurityEvent)=>void;onDismiss:(event:SecurityEvent)=>void;onSms:(event:SecurityEvent)=>void;onOpenClip:(event:SecurityEvent)=>void}) {
+const SIGNAL_TEXT: Record<string, string> = { holding_tool: "holding a tool", prying_lock: "prying at lock", kicking_door: "kicking door", breaking_glass: "breaking glass", pouring_liquid: "pouring liquid", weapon_visible: "possible weapon" };
+function AiCheckTag({check}:{check:AiCheck}) {
+  const secs = check.elapsedMs !== undefined ? ` · ${(check.elapsedMs/1000).toFixed(1)}s` : "";
+  const label = check.status === "pending" ? "SECOND CHECK RUNNING…" : check.status === "ok" ? (check.signals?.length ? `SECOND CHECK: POSSIBLE ${check.signals.map((s) => SIGNAL_TEXT[s] ?? s).join(", ").toUpperCase()} (${check.confidence?.toUpperCase()})` : "SECOND CHECK: NOTHING SEEN") : check.status === "timeout" ? "SECOND CHECK TIMED OUT" : check.status === "off" ? "SECOND CHECK OFF" : check.status === "no-frames" ? "SECOND CHECK: NO MASKED FRAMES" : "SECOND CHECK FAILED";
+  const title = [check.description, check.objectsInHands?.length ? `In hands: ${check.objectsInHands.join(", ")}` : "", check.error, check.followUp ? `Follow-up SMS: ${check.followUp.status}${check.followUp.error ? ` (${check.followUp.error})` : ""}` : "", check.model].filter(Boolean).join(" · ");
+  return <span className={`tag ${check.status === "ok" && check.signals?.length ? "pending" : ""}`} title={title}>{label}{secs}</span>;
+}
+function EventList({events,onApprove,onDismiss,onSms,onOpenClip,onOpenEvidence}:{events:SecurityEvent[];onApprove:(event:SecurityEvent)=>void;onDismiss:(event:SecurityEvent)=>void;onSms:(event:SecurityEvent)=>void;onOpenClip:(event:SecurityEvent)=>void;onOpenEvidence:(incidentId:string)=>void}) {
   return <div className="event-list">{events.map(event=><article className="event-row" key={event.id}>
     <div className={`event-mark ${event.kind==="possible-activity"?"alert":""}`}>{event.kind==="possible-activity"?<Zap/>:<FileText/>}</div>
-    <div className="event-copy"><div className="event-title-line"><strong>{event.title}</strong><span className="event-time">{timeLabel(event.createdAt)} · {new Intl.DateTimeFormat(undefined,{month:"short",day:"numeric"}).format(new Date(event.createdAt))}</span></div><p>{event.detail}</p><div style={{display:"flex",gap:7,alignItems:"center",flexWrap:"wrap",marginTop:8}}><span className={`tag ${event.status}`}>Clip review: {event.status}</span>{event.movementScore!==undefined&&<span className="tag">MOVEMENT CUE {Math.round(event.movementScore*100)}%</span>}{event.smsStatus&&<span className={`tag ${event.smsStatus === "queued" ? "approved" : "pending"}`}>{event.smsMode === "trial" ? "TRIAL PRESET SMS" : "SMS"} {event.smsStatus}{event.smsStatus === "queued" ? " · delivery unconfirmed" : ""}</span>}{event.clipKey&&<button className="text-link" onClick={()=>onOpenClip(event)}><Video size={12}/> View approved clip</button>}{event.status==="approved"&&<button className="text-link" onClick={()=>onSms(event)}><MessageSquare size={12}/> Send another SMS manually</button>}</div>
+    <div className="event-copy"><div className="event-title-line"><strong>{event.title}</strong><span className="event-time">{timeLabel(event.createdAt)} · {new Intl.DateTimeFormat(undefined,{month:"short",day:"numeric"}).format(new Date(event.createdAt))}</span></div><p>{event.detail}</p><div style={{display:"flex",gap:7,alignItems:"center",flexWrap:"wrap",marginTop:8}}><span className={`tag ${event.status}`}>Clip review: {event.status}</span>{event.movementScore!==undefined&&<span className="tag">MOVEMENT CUE {Math.round(event.movementScore*100)}%</span>}{event.smsStatus&&<span className={`tag ${event.smsStatus === "queued" ? "approved" : "pending"}`}>{event.smsMode === "trial" ? "TRIAL PRESET SMS" : "SMS"} {event.smsStatus}{event.smsStatus === "queued" ? " · delivery unconfirmed" : ""}</span>}{event.clipKey&&<button className="text-link" onClick={()=>onOpenClip(event)}><Video size={12}/> View approved clip</button>}{event.aiCheck&&<AiCheckTag check={event.aiCheck}/>}{event.evidenceId&&(Date.now()-new Date(event.createdAt).getTime()<24*3600_000?<button className="text-link" onClick={()=>onOpenEvidence(event.evidenceId!)}><LockKeyhole size={12}/> Unlock raw evidence</button>:<span className="tag">RAW EVIDENCE EXPIRED</span>)}{event.status==="approved"&&<button className="text-link" onClick={()=>onSms(event)}><MessageSquare size={12}/> Send another SMS manually</button>}</div>
       {event.smsError&&<p role="status">{event.smsError}</p>}
       {event.status==="pending"&&<div className="event-review" style={{marginTop:10}}><button className="btn btn-light btn-small" onClick={()=>onApprove(event)}><Check/> {event.kind === "manual-review" ? "Mark reviewed" : "Approve clip saving"}</button><button className="btn btn-quiet btn-small" onClick={()=>onDismiss(event)}><X/> Dismiss clip</button></div>}
     </div>

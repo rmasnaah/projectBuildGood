@@ -6,7 +6,7 @@
   "scripts": {
     "dev": "tsx server/index.ts",
     "build": "tsc --noEmit && vite build",
-    "test": "tsx --test src/evaluation/*.test.ts src/alerts/*.test.ts server/*.test.ts",
+    "test": "tsx --test src/evaluation/*.test.ts src/alerts/*.test.ts src/privacy/*.test.ts server/*.test.ts",
     "test:e2e": "tsc --project tsconfig.e2e.json && playwright test",
     "start": "NODE_ENV=production tsx server/index.ts"
   },

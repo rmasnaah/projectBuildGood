@@ -47,6 +47,20 @@ export const autoAlertApi = {
     apiRequest<AutoReceipt>("/api/sms/auto/trigger", { method: "POST", body: JSON.stringify(input), signal: AbortSignal.timeout(20_000) }),
 };
 
+export type VisionCheckResponse = {
+  status: "ok" | "timeout" | "error";
+  result?: { signals: Record<string, boolean>; objectsInHands: string[]; description: string; confidence: "low" | "medium" | "high" };
+  error?: string;
+  model: string;
+  elapsedMs: number;
+  followUp: { status: string; error?: string } | null;
+};
+export const visionApi = {
+  /** Server gives the model 6 s; this adds headroom for upload and the follow-up SMS. */
+  check: (input: { checkId: string; frames: string[] }) =>
+    apiRequest<VisionCheckResponse>("/api/ai/check", { method: "POST", body: JSON.stringify(input), signal: AbortSignal.timeout(15_000) }),
+};
+
 export function useAuthState() {
   const [status, setStatus] = useState<AuthStatus | null>(null);
   const [loading, setLoading] = useState(true);
@@ -68,7 +82,7 @@ export function useAuthState() {
   useEffect(() => {
     void refresh();
   }, [refresh]);
-
+ 
   const login = useCallback(async (pin: string) => {
     setError(null);
     const result = await apiRequest<{ authenticated: true }>("/api/auth/login", {

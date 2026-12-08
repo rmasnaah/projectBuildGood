@@ -8,6 +8,7 @@ import { rateLimit } from "express-rate-limit";
 import { createServer as createViteServer } from "vite";
 import { createAutoAlertService, validatePair } from "./auto-alerts";
 import { createEnvironmentTwilioClient } from "./twilio";
+import { checkFrames, followUpMessage, validFrames, MAX_FRAMES, MAX_FRAME_CHARS } from "./vision-check";
 import { hasSmsConsent, parseSmsSettings } from "./sms-settings";
 import { sameSmsSettings, smsRouteKey, TRIAL_ROUTE_KEY, TRIAL_TEMPLATE, type SmsSettings } from "../src/alerts/sms";
 
@@ -23,6 +24,8 @@ if (!sessionSecret) {
 
 app.set("trust proxy", 1);
 app.disable("x-powered-by");
+// Face-masked frames for the vision check are larger than every other request body.
+app.use("/api/ai/check", express.json({ limit: `${Math.ceil((MAX_FRAMES * MAX_FRAME_CHARS) / 1024) + 16}kb` }));
 app.use(express.json({ limit: "20kb" }));
 
 app.use((req, res, next) => {
@@ -204,6 +207,49 @@ app.post("/api/sms/auto/trigger", requireOwner, smsLimiter, async (req, res) => 
   } catch {
     res.status(503).json({ error: "Automatic SMS safety storage failed. Provider outcome may be unknown; do not assume delivery or retry with a new incident." });
   }
+});
+
+const visionLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  limit: 12,
+  standardHeaders: "draft-8",
+  legacyHeaders: false,
+});
+/** Follow-up SMS bookkeeping: one per check id, at most one every two minutes per recipient. In-memory, single instance. */
+const followUpsSent = new Set<string>();
+const lastFollowUpAt = new Map<string, number>();
+const FOLLOW_UP_GAP_MS = 2 * 60 * 1000;
+
+app.get("/api/ai/status", requireOwner, (_req, res) => {
+  res.json({ configured: Boolean(process.env.GEMINI_API_KEY), model: process.env.GEMINI_MODEL || undefined });
+});
+
+app.post("/api/ai/check", requireOwner, visionLimiter, async (req, res) => {
+  const apiKey = process.env.GEMINI_API_KEY;
+  if (!apiKey) { res.status(503).json({ error: "Add GEMINI_API_KEY in Secrets to turn on the second check." }); return; }
+  const { checkId, frames } = req.body ?? {};
+  if (typeof checkId !== "string" || !/^[0-9a-f-]{36}$/i.test(checkId) || !validFrames(frames)) {
+    res.status(400).json({ error: "Expected a check id and 1-6 face-masked JPEG frames." }); return;
+  }
+  const outcome = await checkFrames(frames, { apiKey, model: process.env.GEMINI_MODEL });
+  let followUp: { status: string; error?: string } | null = null;
+  const config = (req as SessionRequest).session?.autoAlert;
+  const message = outcome.status === "ok" ? followUpMessage(outcome.result) : null;
+  if (message && config?.provider === "twilio" && parseSmsSettings(config) && !followUpsSent.has(checkId)) {
+    if (config.mode !== "standard") followUp = { status: "skipped", error: "Trial mode can only send the Twilio preset, so no follow-up text was sent." };
+    else if (Date.now() - (lastFollowUpAt.get(config.phone) ?? 0) < FOLLOW_UP_GAP_MS) followUp = { status: "suppressed", error: "A follow-up was sent less than two minutes ago." };
+    else {
+      followUpsSent.add(checkId);
+      lastFollowUpAt.set(config.phone, Date.now());
+      try {
+        const result = await twilio.send(config.from, config.phone, message);
+        followUp = { status: result.status, ...(result.error ? { error: result.error } : {}) };
+      } catch {
+        followUp = { status: "unknown", error: "Could not confirm the follow-up SMS. Not retried." };
+      }
+    }
+  }
+  res.json({ ...outcome, followUp });
 });
 
 app.post("/api/sms/send", requireOwner, smsLimiter, async (req, res) => {
