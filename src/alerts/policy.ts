@@ -1,12 +1,11 @@
-import { MAX_SAMPLE_GAP_MS, MOVEMENT_THRESHOLD } from "../evaluation/movement";
-import type { SmsMode } from "./sms";
+import { MAX_SAMPLE_GAP_MS, MOVEMENT_THRESHOLD } from "../evaluation/movement.js";
+import type { SmsMode } from "./sms.js";
 
-export const BURST_WINDOW_MS = 30_000;
 export const QUIET_SEPARATION_MS = 1_000;
 export const SMS_REPEAT_MS = 300_000;
-export const AUTO_ALERT_MESSAGE = "AI Guard: Two movement bursts flagged at the front camera within 30 seconds. Check the property. This is not confirmed forced entry.";
-export type Burst = { id: string; occurredAt: number; speed: number; ordinal: 1 | 2 };
-export type BurstPair = [Burst, Burst];
+export const AUTO_ALERT_MESSAGE = "First Guard: Movement flagged at the front camera. Check the property. This is not confirmed forced entry.";
+export const EVALUATION_ALERT_MESSAGE = "First Guard: Possible activity flagged while reviewing recorded footage. This is not confirmed forced entry.";
+export type Burst = { id: string; occurredAt: number; speed: number };
 export type AutoReceipt = {
   status: "queued" | "failed" | "unknown" | "suppressed";
   burstIds: string[];
@@ -30,23 +29,18 @@ export type AutoStatus = {
 
 /** Count starts of movement bursts, never every crossed frame.
  * Missing/slow frames break quiet observations; they cannot rearm a burst.
+ * Every distinct burst is a complete, standalone trigger -- there is no
+ * pairing or window to wait on.
  */
 export function createBurstTracker(id: () => string = () => crypto.randomUUID()) {
   let ready = true;
   let quietSince: number | null = null;
   let lastTime: number | null = null;
-  let first: Burst | null = null;
-  const expire = (time: number) => {
-    if (first && (time - first.occurredAt > BURST_WINDOW_MS || time < first.occurredAt)) first = null;
-    return first;
-  };
   return {
-    tick: expire,
-    update(speed: number | null, time: number): { burst: Burst; pair?: BurstPair } | null {
+    update(speed: number | null, time: number): { burst: Burst } | null {
       if (!Number.isFinite(time)) return null;
-      expire(time);
       if (lastTime !== null && time <= lastTime) {
-        if (time < lastTime) { first = null; quietSince = null; ready = false; }
+        if (time < lastTime) { quietSince = null; ready = false; }
         return null;
       }
       const gap = lastTime !== null && time - lastTime > MAX_SAMPLE_GAP_MS;
@@ -64,11 +58,7 @@ export function createBurstTracker(id: () => string = () => crypto.randomUUID())
       quietSince = null;
       if (!ready) return null;
       ready = false;
-      const burst: Burst = { id: id(), occurredAt: time, speed, ordinal: first ? 2 : 1 };
-      if (!first) { first = burst; return { burst }; }
-      const pair: BurstPair = [first, burst];
-      first = null;
-      return { burst, pair };
+      return { burst: { id: id(), occurredAt: time, speed } };
     },
   };
 }

@@ -1,10 +1,11 @@
 import { FilesetResolver, PoseLandmarker } from "@mediapipe/tasks-vision";
-import { createMovementDetector, jointPositions, MOVEMENT_JOINTS } from "./movement";
+import { createMovementDetector, jointPositions, MOVEMENT_JOINTS, type PosePoint } from "./movement";
 import { EVALUATION_RULE, SAMPLE_FPS, type ClipResult } from "./results";
+import { ensureDecodable, type DecodeStatus } from "./videoDecode";
 
-function abortError() { return new DOMException("Evaluation cancelled.", "AbortError"); }
+export function abortError(message = "Evaluation cancelled.") { return new DOMException(message, "AbortError"); }
 
-function waitForVideo(video: HTMLVideoElement, event: string, signal: AbortSignal): Promise<void> {
+export function waitForVideo(video: HTMLVideoElement, event: string, signal: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     const cleanup = () => {
       video.removeEventListener(event, ready);
@@ -28,8 +29,13 @@ export async function analyzeClip(
   file: File,
   signal: AbortSignal,
   onProgress: (fraction: number) => void,
+  onStatus?: (status: DecodeStatus) => void,
+  onConverted?: (file: File) => void,
 ): Promise<ClipResult> {
-  const url = URL.createObjectURL(file);
+  const resolved = await ensureDecodable(file, signal, (status) => onStatus?.(status));
+  if (resolved.converted) onConverted?.(resolved.file);
+  onStatus?.({ phase: "analyzing", fraction: 0 });
+  const url = URL.createObjectURL(resolved.file);
   const video = document.createElement("video");
   video.muted = true;
   video.playsInline = true;
@@ -68,8 +74,16 @@ export async function analyzeClip(
         video.currentTime = time;
         await seeked;
       }
-      const result = model.detectForVideo(video, time * 1000 + 1);
-      const landmarks = result.landmarks[0];
+      let landmarks: PosePoint[] | undefined;
+      try {
+        const result = model.detectForVideo(video, time * 1000 + 1);
+        try { landmarks = result.landmarks[0]; } finally { result.close(); }
+      } catch {
+        // A single bad frame (e.g. a degenerate internal crop) must not abort the whole
+        // clip and lose every candidate found so far. Treat it as no detection, same as
+        // the live monitor's render loop already does for inference failures.
+        landmarks = undefined;
+      }
       // Diagnostics only: live logic does NOT currently gate its flag on this coverage check.
       const visible = landmarks && MOVEMENT_JOINTS.every((i) =>
         landmarks[i] && (landmarks[i].visibility ?? 0) >= 0.5);

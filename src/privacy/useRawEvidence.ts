@@ -13,7 +13,13 @@ export type UnlockedSegment = { startedAt: number; endedAt: number; url: string;
  * Break-glass raw evidence. Raw camera video is recorded ONLY when a vault exists, held in memory,
  * and written (encrypted) only around a flag. With no flag, nothing raw reaches storage.
  */
-export function useRawEvidence() {
+/**
+ * `enabled` gates the vault check/purge effect below: pass true only on routes that
+ * actually need it (Monitor, for camera flagging; Settings, for the vault card).
+ * Otherwise this hook would open IndexedDB on every page just by being mounted in
+ * App, including pages (like Evaluation) that must never touch storage on load.
+ */
+export function useRawEvidence(enabled: boolean) {
   const [vaultReady, setVaultReady] = useState<boolean | null>(null);
   const [storageError, setStorageError] = useState("");
   const lockKeyRef = useRef<CryptoKey | null>(null);
@@ -30,12 +36,13 @@ export function useRawEvidence() {
   }, []);
 
   useEffect(() => {
+    if (!enabled) return;
     void refreshVault();
     const purge = () => void store.purgeExpired().catch(() => undefined);
     purge();
     const timer = window.setInterval(purge, PURGE_EVERY_MS);
     return () => window.clearInterval(timer);
-  }, [refreshVault]);
+  }, [enabled, refreshVault]);
 
   const persist = useCallback(async (order: PersistOrder<Blob>) => {
     const lockKey = lockKeyRef.current;

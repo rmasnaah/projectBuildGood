@@ -11,26 +11,24 @@ function quiet(t: ReturnType<typeof tracker>, from: number, to: number) {
 }
 test("adjacent high-speed frames and continuous motion count as one burst", () => {
   const t = tracker();
-  assert.equal(t.update(2, 100)?.burst.ordinal, 1);
+  assert.ok(t.update(2, 100)?.burst);
   for (let ms = 200; ms < 30_000; ms += 100) assert.equal(t.update(2, ms), null);
 });
-test("two distinct bursts within 30 seconds complete exactly one pair", () => {
+test("every distinct burst is its own immediate, complete trigger", () => {
   const t = tracker();
   const first = t.update(2, 100)!.burst;
   quiet(t, 200, 1200);
-  const second = t.update(2, 1300)!;
-  assert.equal(second.burst.ordinal, 2);
-  assert.deepEqual(second.pair?.map((b) => b.id), [first.id, second.burst.id]);
+  const second = t.update(2, 1300)!.burst;
+  assert.notEqual(first.id, second.id);
   assert.equal(t.update(2, 1400), null);
 });
-test("a two-second movement followed by one second of quiet and the same movement completes a pair", () => {
+test("a two-second movement followed by one second of quiet and the same movement triggers again", () => {
   const t = tracker();
   const first = t.update(2, 100)!.burst;
   for (let ms = 200; ms <= 2000; ms += 100) assert.equal(t.update(2, ms), null);
   quiet(t, 2100, 3000);
-  const repeatedMovement = t.update(2, 3100)!;
-  assert.equal(repeatedMovement.burst.ordinal, 2);
-  assert.deepEqual(repeatedMovement.pair?.map((b) => b.id), [first.id, repeatedMovement.burst.id]);
+  const repeatedMovement = t.update(2, 3100)!.burst;
+  assert.notEqual(first.id, repeatedMovement.id);
 });
 test("brief dip below threshold cannot rearm", () => {
   const t = tracker();
@@ -46,22 +44,9 @@ test("one second of observed quiet is required, not missing or stalled frames", 
   t.update(0.2, 1400);
   assert.equal(t.update(2, 1500), null);
   quiet(t, 1600, 2600);
-  assert.equal(t.update(2, 2700)?.burst.ordinal, 2);
+  assert.ok(t.update(2, 2700)?.burst);
 });
-test("a stale first burst expires and the next burst starts a fresh pair", () => {
-  const t = tracker();
-  t.update(2, 100);
-  quiet(t, 200, 31_000);
-  assert.equal(t.tick(31_001), null);
-  assert.equal(t.update(2, 31_100)?.burst.ordinal, 1);
-});
-test("the exact 30-second boundary is included", () => {
-  const t = tracker();
-  t.update(2, 100);
-  quiet(t, 200, 30_000);
-  assert.ok(t.update(2, 30_100)?.pair);
-});
-test("duplicate and backwards times cannot manufacture a pair", () => {
+test("duplicate and backwards times never manufacture a spurious burst", () => {
   const t = tracker();
   t.update(2, 100);
   assert.equal(t.update(2, 100), null);

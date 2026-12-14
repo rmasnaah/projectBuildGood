@@ -46,7 +46,6 @@ function formatCountdown(seconds: number) {
 function statusLabel(
   armed: boolean,
   cameraStatus: CameraStatus,
-  firstAt: number | null,
   sending: boolean,
   receiptStatus: string | undefined,
   cooldownRemaining: number,
@@ -60,14 +59,12 @@ function statusLabel(
   if (receiptStatus === "failed") return "SMS request failed";
   if (receiptStatus === "unknown") return "Outcome unknown";
   if (cooldownRemaining > 0) return receiptStatus === "queued" ? "Queued · repeat limit active" : "Repeat limit active";
-  if (armed && firstAt !== null) return "Armed · counting";
-  if (armed) return "Armed · waiting";
-  return hasSetup ? "Disarmed" : "Not configured";
+  return "Armed";
 }
 
 function stateTone(label: string) {
   if (label.includes("unknown") || label.includes("failed")) return "is-alert";
-  if (label.includes("paused") || label.includes("limit") || label.includes("counting")) return "is-caution";
+  if (label.includes("paused") || label.includes("limit")) return "is-caution";
   if (label.includes("Queued") || label.includes("Sending")) return "is-progress";
   if (label.startsWith("Armed")) return "is-ready";
   return "is-neutral";
@@ -88,12 +85,8 @@ export default function AutoAlertPanel({
     error,
     busy,
     sending,
-    firstAt,
     lastBurstAt,
-    lastPair,
     receipt,
-    clock,
-    windowRemaining,
     cooldownRemaining,
     message,
     configure,
@@ -117,15 +110,13 @@ export default function AutoAlertPanel({
   const label = statusLabel(
     armed,
     cameraStatus,
-    firstAt,
     sending,
     latestReceipt?.status,
     cooldownRemaining,
     setupComplete,
     error,
   );
-  const pairRecorded = Boolean(latestReceipt && (latestReceipt.status === "queued" || latestReceipt.status === "failed" || latestReceipt.status === "unknown" || latestReceipt.status === "suppressed"));
-  const counter = firstAt !== null ? "1/2" : lastPair && clock - lastPair[1].occurredAt < 3000 ? "2/2" : "0/2";
+  const burstRecorded = Boolean(latestReceipt && (latestReceipt.status === "queued" || latestReceipt.status === "failed" || latestReceipt.status === "unknown" || latestReceipt.status === "suppressed"));
   const canArm = setupComplete && consent && !busy && !sending && !armed;
   const cameraIsActive = cameraStatus === "monitoring";
 
@@ -150,45 +141,17 @@ export default function AutoAlertPanel({
 
       <div className="auto-alert__body">
         <div className="auto-alert__logic">
-          <div className="auto-alert__counter" aria-label={`${counter} movement bursts in the current window`}>
-            <div className="auto-alert__counter-top">
-              <span className="auto-alert__section-label">BURST WINDOW</span>
-              <span className="auto-alert__window">30 sec</span>
-            </div>
-            <div className="auto-alert__count-line">
-              <strong>{counter}</strong>
-              <span>distinct movement bursts</span>
-            </div>
-            <div className="auto-alert__progress" aria-hidden="true">
-              <span className={firstAt !== null ? "is-half" : ""} />
-              <span />
-            </div>
-            {firstAt !== null ? (
-              <div className="auto-alert__expiry">
-                <span>First burst at <strong>{formatTime(firstAt)}</strong></span>
-                <span>Expires in <strong className="mono">{formatCountdown(windowRemaining)}</strong></span>
-              </div>
-            ) : (
-              <p className="auto-alert__subtle">A fresh pair starts after the movement conditions are met.</p>
-            )}
-          </div>
-
           <div className="auto-alert__timeline" aria-label="Recent burst and SMS activity">
             <div className="auto-alert__timeline-head">
               <span className="auto-alert__section-label">LATEST ACTIVITY</span>
               {lastBurstAt !== null && <span className="mono">{formatTime(lastBurstAt)}</span>}
             </div>
-            {pairRecorded ? (
+            {burstRecorded ? (
               <ol className="auto-alert__receipt-timeline">
                 <li>
                   <span className="auto-alert__timeline-dot" />
-                  <div><strong>Burst 1</strong><span>Distinct burst recorded</span></div>
+                  <div><strong>Movement burst</strong><span>Distinct burst recorded</span></div>
                   <time>{formatTime(latestReceipt?.burstTimes?.[0])}</time>
-                </li>
-                <li>
-                  <span className="auto-alert__timeline-dot is-second" />
-                  <div><strong>Burst 2</strong><span>Pair completed</span></div>
-                  <time>{formatTime(latestReceipt?.burstTimes?.[1])}</time>
                 </li>
                 <li className="auto-alert__timeline-result">
                   <span className="auto-alert__timeline-dot is-result" />
@@ -200,23 +163,8 @@ export default function AutoAlertPanel({
                   <time>{formatTime(latestReceipt?.recordedAt)}</time>
                 </li>
               </ol>
-            ) : lastPair && firstAt === null ? (
-              <p className="auto-alert__subtle">Two bursts at {formatTime(lastPair[0].occurredAt)} and {formatTime(lastPair[1].occurredAt)}. {armed ? sending ? "SMS request in progress." : "See SMS status above." : "No SMS: automatic alerts are disarmed."}</p>
-            ) : firstAt !== null ? (
-              <ol className="auto-alert__receipt-timeline">
-                <li>
-                  <span className="auto-alert__timeline-dot is-first" />
-                  <div><strong>Burst 1</strong><span>Waiting for a separate second burst</span></div>
-                  <time>{formatTime(firstAt)}</time>
-                </li>
-                <li className="is-upcoming">
-                  <span className="auto-alert__timeline-dot" />
-                  <div><strong>Burst 2</strong><span>Requires at least 1 second below threshold</span></div>
-                  <time>Pending</time>
-                </li>
-              </ol>
             ) : (
-              <p className="auto-alert__subtle">No burst pair recorded in this session.</p>
+              <p className="auto-alert__subtle">No movement burst recorded in this session. One distinct burst, at any point, is enough to request an SMS.</p>
             )}
           </div>
         </div>
@@ -283,7 +231,7 @@ export default function AutoAlertPanel({
                 {trialMode && (
                   <div className="auto-alert__notice is-warning" role="note">
                     <strong>Trial route limitations</strong>
-                    <span>Twilio supplies the sender and fixed preset wording. This preset has no AI Guard event details, uses trial allowance, and is limited to 5 verified US recipients during the provider’s 30-day trial. Not production security monitoring.</span>
+                    <span>Twilio supplies the sender and fixed preset wording. This preset has no First Guard event details, uses trial allowance, and is limited to 5 verified US recipients during the provider’s 30-day trial. Not production security monitoring.</span>
                   </div>
                 )}
               <label className="auto-alert__consent">
@@ -300,7 +248,7 @@ export default function AutoAlertPanel({
               <button className="btn btn-primary auto-alert__action" type="button" onClick={arm} disabled={!canArm}>
                 {busy ? "Arming…" : sending ? "Request pending…" : "Arm automatic SMS"}
               </button>
-              <p className="auto-alert__plain-note">One-time explicit arming. Once armed, qualifying burst pairs can request SMS automatically without per-alert approval.</p>
+              <p className="auto-alert__plain-note">One-time explicit arming. Once armed, a single qualifying burst can request SMS automatically without per-alert approval.</p>
             </div>
           )}
 
@@ -314,7 +262,7 @@ export default function AutoAlertPanel({
 
       <div className="auto-alert__footer">
         <div className="auto-alert__conditions">
-          <p><strong>Two DISTINCT bursts within 30 seconds.</strong> At least 1 second of below-threshold movement must separate them; continuous movement is not counted twice.</p>
+          <p><strong>One distinct movement burst, at any point.</strong> At least 1 second of below-threshold movement must separate two bursts; continuous movement is not counted twice.</p>
           <p>Repeat SMS is limited to one attempt every five minutes. Upper-body and hip movement are generic cues, not verified kick or knob intent. Offline evaluation never sends.</p>
           <p>Clip saving still requires owner approval. Automation runs only while this browser stays open on Monitor and the camera is active; stopping or navigating away pauses it.</p>
         </div>

@@ -17,12 +17,15 @@ export type SecurityEvent = {
   movementScore?: number;
   detectorRule?: string;
   burstId?: string;
-  burstOrdinal?: 1 | 2;
   speed?: number;
+  /** Which body region moved fastest, per classifyMovementRegion -- a coarse heuristic, not a trained classifier. */
+  region?: "legs" | "arms" | "torso" | "whole-body";
   smsStatus?: "queued" | "failed" | "unknown" | "suppressed";
   smsError?: string;
   smsMessageId?: string;
   smsMode?: "trial" | "standard";
+  /** Instant per-burst email (see /api/alerts/movement-email), independent of the AI second check below. */
+  emailAlert?: { status: "sent" | "skipped" | "failed"; error?: string };
 };
 
 export type CameraStatus = "idle" | "starting" | "monitoring" | "error";
@@ -45,4 +48,7 @@ export type AiCheck = {
   elapsedMs?: number;
   error?: string;
   followUp?: { status: string; error?: string } | null;
+  /** Percentage breakdown across the full intrusion label set, for the ranked-rows display.
+   * Separate call from the boolean signals above; never changes what triggers SMS/email. */
+  labelScores?: { scores: Record<string, number>; description: string; elapsedMs: number };
 };

@@ -68,7 +68,7 @@ export function EvidenceUnlockModal({ evidence, incidentId, onClose }: { evidenc
       </form> : segments.length === 0 ? <div className="notice info">No raw footage remains for this event. It may have expired (24 hours), been deleted, or not been saved.</div> : <>
         <div style={{ display: "grid", gap: 10, maxHeight: "60vh", overflowY: "auto" }}>{segments.map((s, i) => <div key={s.url}>
           <div className="mono" style={{ fontSize: 10, marginBottom: 4 }}>{clock(s.startedAt)} – {clock(s.endedAt)}</div>
-          <video controls src={s.url} style={{ width: "100%", borderRadius: 7, background: "#173c38" }} />
+          <video controls src={s.url} style={{ width: "100%", borderRadius: 4, background: "#040d0b" }} />
           <a className="text-link" href={s.url} download={`ai-guard-raw-${incidentId}-${i + 1}.webm`}><ArrowDownToLine size={12} /> Download (unencrypted copy)</a>
         </div>)}</div>
       </>}

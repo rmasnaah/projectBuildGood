@@ -16,7 +16,10 @@ export type VisionOutcome =
   | { status: "timeout" | "error"; error: string; model: string; elapsedMs: number };
 
 export const DEFAULT_VISION_MODEL = "gemini-3.8-flash";
-export const VISION_TIMEOUT_MS = 6_000;
+// A real request sends up to MAX_FRAMES full images, not one tiny test frame --
+// 6s was tuned against the latter and timed out under real multi-frame payloads.
+// Needs the function's own maxDuration raised to match (see vercel.json).
+export const VISION_TIMEOUT_MS = 20_000;
 export const MAX_FRAMES = 6;
 /** Base64 length cap per frame (~225 KB JPEG). */
 export const MAX_FRAME_CHARS = 300_000;
@@ -82,7 +85,7 @@ export function followUpMessage(result: VisionResult): string | null {
   if (!found.length) return null;
   const what = found.map((s) => SIGNAL_LABELS[s]).join(", ");
   const objects = result.objectsInHands.length ? ` Objects in hands: ${result.objectsInHands.join(", ")}.` : "";
-  return `AI Guard update: second check sees possible ${what} at your door (${result.confidence} confidence).${objects} Not confirmed. Review the app now.`.slice(0, 320);
+  return `First Guard update: second check sees possible ${what} at your door (${result.confidence} confidence).${objects} Not confirmed. Review the app now.`.slice(0, 320);
 }
 
 export async function checkFrames(frames: string[], options: { apiKey: string; model?: string; timeoutMs?: number; http?: typeof fetch }): Promise<VisionOutcome> {
@@ -95,7 +98,9 @@ export async function checkFrames(frames: string[], options: { apiKey: string; m
       headers: { "Content-Type": "application/json", "x-goog-api-key": options.apiKey },
       body: JSON.stringify({
         contents: [{ role: "user", parts: [...frames.map((data) => ({ inlineData: { mimeType: "image/jpeg", data } })), { text: PROMPT }] }],
-        generationConfig: { responseMimeType: "application/json", responseSchema: SCHEMA, maxOutputTokens: 1024 },
+        // "low" is the cheapest thinking tier this model supports (it cannot disable thinking
+        // outright); cutting reasoning tokens here also helps latency against the tight budget below.
+        generationConfig: { responseMimeType: "application/json", responseSchema: SCHEMA, maxOutputTokens: 1024, thinkingConfig: { thinkingLevel: "low" } },
       }),
       signal: AbortSignal.timeout(options.timeoutMs ?? VISION_TIMEOUT_MS),
     });

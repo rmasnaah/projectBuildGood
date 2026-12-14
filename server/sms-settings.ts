@@ -1,5 +1,5 @@
-import type { SmsSettings } from "../src/alerts/sms";
-import { validPhone } from "./twilio";
+import type { SmsSettings } from "../src/alerts/sms.js";
+import { validPhone } from "./twilio.js";
 
 export function parseSmsSettings(value: unknown): SmsSettings | null {
   if (!value || typeof value !== "object") return null;

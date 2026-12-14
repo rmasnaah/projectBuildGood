@@ -1,0 +1,335 @@
+.gesto-campaign-list {
+  display: grid;
+  gap: 10px;
+}
+
+.gesto-campaign-card {
+  display: flex;
+  gap: 12px;
+  align-items: flex-start;
+  padding: 14px 16px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--card-raised);
+  cursor: pointer;
+  transition: border-color .15s ease;
+  overflow: hidden;
+}
+
+.gesto-campaign-card.has-hero {
+  flex-direction: column;
+  gap: 0;
+  padding: 0;
+}
+
+.gesto-campaign-hero {
+  width: 100%;
+  height: 160px;
+  background-size: cover;
+  background-position: center;
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.gesto-campaign-hero-scrim {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  justify-content: flex-end;
+  gap: 8px;
+  padding: 14px 16px;
+  background: linear-gradient(0deg, #06110dee 0%, #06110d66 55%, transparent 100%);
+}
+
+.gesto-campaign-hero-scrim strong {
+  color: #fff;
+  font-size: 18px;
+  text-shadow: 0 1px 4px #000a;
+}
+
+.gesto-campaign-badges {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gesto-campaign-card.has-hero .gesto-campaign-body {
+  padding: 14px 16px;
+}
+
+.gesto-campaign-card:hover {
+  border-color: var(--forest);
+}
+
+.gesto-campaign-card.selected {
+  border-color: var(--lime);
+}
+
+.gesto-campaign-card input[type="radio"] {
+  margin-top: 3px;
+  flex: 0 0 auto;
+}
+
+.gesto-campaign-body {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.gesto-campaign-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.gesto-campaign-stats {
+  display: flex;
+  gap: 14px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.gesto-register {
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: var(--paper);
+}
+
+.gesto-register-card {
+  width: 100%;
+  max-width: 420px;
+  background: var(--card);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  padding: 28px;
+}
+
+.gesto-register-card h1 {
+  margin: 4px 0 8px;
+  font-size: 20px;
+  color: var(--ink);
+}
+
+.gesto-step-wait {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.gesto-camera-window {
+  position: relative;
+  width: 100%;
+  aspect-ratio: 4 / 3;
+  border-radius: 4px;
+  overflow: hidden;
+  background: #040d0b;
+  border: 1px solid var(--line);
+}
+
+.gesto-camera-video {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  transform: scaleX(-1);
+}
+
+.gesto-kiosk {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 24px;
+  background: var(--paper);
+}
+
+.gesto-kiosk-campaign {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  color: var(--ink);
+}
+
+.gesto-kiosk-campaign .movement-bar {
+  flex: 1;
+  max-width: 320px;
+}
+
+.gesto-kiosk-tally {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--lime);
+  font: 11px var(--mono);
+  letter-spacing: .05em;
+  text-transform: uppercase;
+}
+
+.gesto-kiosk-camera {
+  position: relative;
+  flex: 1;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #040d0b;
+  border: 1px solid var(--line);
+}
+
+.gesto-kiosk-camera .gesto-camera-video {
+  border-radius: 0;
+}
+
+.gesto-kiosk-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  text-align: center;
+  padding: 24px;
+  color: var(--ink);
+  background: linear-gradient(180deg, #06110d00 0%, #06110dcc 100%);
+}
+
+.gesto-kiosk-overlay h1 {
+  font-size: 28px;
+  margin: 0;
+}
+
+.gesto-kiosk-overlay svg {
+  color: var(--lime);
+}
+
+.gesto-kiosk-notice {
+  color: var(--amber);
+}
+
+.gesto-donor-list {
+  display: grid;
+  gap: 8px;
+}
+
+.gesto-donor-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  padding: 12px 14px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  background: var(--card-raised);
+  flex-wrap: wrap;
+}
+
+.gesto-donor-info {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.gesto-donor-info strong {
+  color: var(--ink);
+  font-size: 13px;
+}
+
+.gesto-donor-date {
+  font-size: 10px;
+}
+
+.gesto-scan-ring {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.gesto-scan-ring::before,
+.gesto-scan-ring::after {
+  content: "";
+  position: absolute;
+  inset: -18px;
+  border: 2px solid var(--lime);
+  border-radius: 50%;
+  animation: gesto-scan-pulse 1.8s ease-out infinite;
+}
+
+.gesto-scan-ring::after {
+  animation-delay: .9s;
+}
+
+@keyframes gesto-scan-pulse {
+  0% { transform: scale(0.6); opacity: .9; }
+  100% { transform: scale(1.8); opacity: 0; }
+}
+
+.gesto-kiosk-scanning-hint {
+  color: var(--muted);
+  font-size: 12px;
+  margin: 0;
+}
+
+.gesto-kiosk-overlay.is-clickable {
+  cursor: pointer;
+}
+
+.gesto-thanks {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+}
+
+.gesto-thanks-burst {
+  position: relative;
+  display: inline-flex;
+  animation: gesto-thanks-pop .5s cubic-bezier(.34, 1.56, .64, 1) both;
+}
+
+.gesto-thanks-message {
+  animation: gesto-thanks-pop .5s cubic-bezier(.34, 1.56, .64, 1) both;
+  animation-delay: .08s;
+  max-width: 560px;
+}
+
+.gesto-thanks-sub {
+  color: var(--lime);
+  font-size: 14px;
+  font-weight: 700;
+  margin: 0;
+}
+
+@keyframes gesto-thanks-pop {
+  0% { transform: scale(0); opacity: 0; }
+  60% { transform: scale(1.15); opacity: 1; }
+  100% { transform: scale(1); opacity: 1; }
+}
+
+.gesto-sparkle {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 6px;
+  height: 6px;
+  margin: -3px;
+  border-radius: 50%;
+  background: var(--lime);
+  opacity: 0;
+  animation: gesto-sparkle-burst .7s ease-out both;
+  animation-delay: .25s;
+}
+
+@keyframes gesto-sparkle-burst {
+  0% { transform: rotate(var(--angle)) translateY(0); opacity: 1; }
+  100% { transform: rotate(var(--angle)) translateY(-46px); opacity: 0; }
+}

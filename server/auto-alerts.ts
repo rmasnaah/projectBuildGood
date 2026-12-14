@@ -2,26 +2,24 @@ import { createHash } from "node:crypto";
 import { mkdir, readFile, rename, writeFile } from "node:fs/promises";
 import path from "node:path";
 import {
-  AUTO_ALERT_MESSAGE, BURST_WINDOW_MS, QUIET_SEPARATION_MS, SMS_REPEAT_MS,
-  type AutoReceipt, type BurstPair,
-} from "../src/alerts/policy";
-import { MOVEMENT_THRESHOLD } from "../src/evaluation/movement";
-import type { SmsSendResult } from "./twilio";
-import { TRIAL_ROUTE_KEY } from "../src/alerts/sms";
+  AUTO_ALERT_MESSAGE, SMS_REPEAT_MS,
+  type AutoReceipt, type Burst,
+} from "../src/alerts/policy.js";
+import { MOVEMENT_THRESHOLD } from "../src/evaluation/movement.js";
+import type { SmsSendResult } from "./twilio.js";
+import { TRIAL_ROUTE_KEY } from "../src/alerts/sms.js";
 
 type Entry = { nextAllowedAt: number; receipts: AutoReceipt[] };
 type Ledger = Record<string, Entry>;
 type Sender = (from: string, to: string, message: string, incidentId: string) => Promise<SmsSendResult>;
 
-export function validatePair(value: unknown, now: number): value is BurstPair {
-  if (!Array.isArray(value) || value.length !== 2) return false;
-  const [a, b] = value;
-  return [a, b].every((burst) => burst && typeof burst.id === "string" &&
-    /^[0-9a-f-]{36}$/i.test(burst.id) && Number.isFinite(burst.occurredAt) &&
-    Number.isFinite(burst.speed) && burst.speed > MOVEMENT_THRESHOLD &&
-    burst.occurredAt <= now + 2_000 && burst.occurredAt >= now - 60_000) &&
-    a.id !== b.id && b.occurredAt - a.occurredAt >= QUIET_SEPARATION_MS &&
-    b.occurredAt - a.occurredAt <= BURST_WINDOW_MS;
+export function validateBurst(value: unknown, now: number): value is Burst {
+  if (!value || typeof value !== "object") return false;
+  const burst = value as Record<string, unknown>;
+  return typeof burst.id === "string" && /^[0-9a-f-]{36}$/i.test(burst.id) &&
+    typeof burst.occurredAt === "number" && Number.isFinite(burst.occurredAt) &&
+    typeof burst.speed === "number" && Number.isFinite(burst.speed) && burst.speed > MOVEMENT_THRESHOLD &&
+    burst.occurredAt <= now + 2_000 && burst.occurredAt >= now - 60_000;
 }
 
 /** A small durable development ledger: reserve before sending, serialize writes,
@@ -65,19 +63,19 @@ export function createAutoAlertService(file: string, send: Sender, now = Date.no
         return { nextAllowedAt: entry?.nextAllowedAt ?? 0, latest: entry?.receipts.at(-1) };
       });
     },
-    async trigger(from: string, to: string, incidentId: string, bursts: BurstPair): Promise<AutoReceipt> {
+    async trigger(from: string, to: string, incidentId: string, burst: Burst): Promise<AutoReceipt> {
       const key = keyFor(from, to);
       const reservation = await locked(async () => {
         const ledger = await load();
         const entry = ledger[key] ?? { nextAllowedAt: 0, receipts: [] };
         const duplicate = entry.receipts.find((receipt) => receipt.incidentId === incidentId);
         if (duplicate) return { receipt: duplicate, send: false };
-        const overlapping = entry.receipts.find((receipt) => receipt.burstIds.some((id) => bursts.some((burst) => burst.id === id)));
+        const overlapping = entry.receipts.find((receipt) => receipt.burstIds.includes(burst.id));
         const recordedAt = now();
         if (overlapping || entry.nextAllowedAt > recordedAt) return {
           send: false,
           receipt: {
-            status: "suppressed", burstIds: bursts.map((b) => b.id), burstTimes: bursts.map((b) => b.occurredAt), incidentId,
+            status: "suppressed", burstIds: [burst.id], burstTimes: [burst.occurredAt], incidentId,
             nextAllowedAt: entry.nextAllowedAt, recordedAt,
             mode: from === TRIAL_ROUTE_KEY ? "trial" : "standard",
             error: "Repeat SMS limited to one attempt every five minutes.",
@@ -85,7 +83,7 @@ export function createAutoAlertService(file: string, send: Sender, now = Date.no
         };
         // A crash or timeout after this write remains unknown, not retried with a new key.
         const receipt: AutoReceipt = {
-          status: "unknown", burstIds: bursts.map((b) => b.id), burstTimes: bursts.map((b) => b.occurredAt), incidentId,
+          status: "unknown", burstIds: [burst.id], burstTimes: [burst.occurredAt], incidentId,
           nextAllowedAt: recordedAt + SMS_REPEAT_MS, recordedAt,
           mode: from === TRIAL_ROUTE_KEY ? "trial" : "standard",
           error: "The provider outcome is not yet known. Do not assume delivery.",
@@ -100,6 +98,59 @@ export function createAutoAlertService(file: string, send: Sender, now = Date.no
       const receipt = reservation.receipt;
       try {
         const result = await send(from, to, AUTO_ALERT_MESSAGE, incidentId);
+        receipt.status = result.status;
+        if (result.messageId) receipt.messageId = result.messageId;
+        if (result.error) receipt.error = result.error;
+        else delete receipt.error;
+      } catch {
+        receipt.status = "unknown";
+        receipt.error = "Connection to the SMS provider failed. Delivery is unknown; automatic retries are disabled to prevent duplicates.";
+      }
+      await locked(async () => {
+        const ledger = await load();
+        const entry = ledger[key];
+        if (!entry) throw new Error("SMS ledger entry disappeared.");
+        entry.receipts = entry.receipts.map((item) => item.incidentId === incidentId ? receipt : item);
+        await save(ledger);
+      });
+      return receipt;
+    },
+    /** For alerts with no live burst to validate or dedupe against (the
+     * Evaluation page's recorded-footage flags). Same per-recipient cooldown
+     * and incidentId idempotency as trigger(), without the burst machinery. */
+    async sendAdHoc(from: string, to: string, incidentId: string, message: string): Promise<AutoReceipt> {
+      const key = keyFor(from, to);
+      const reservation = await locked(async () => {
+        const ledger = await load();
+        const entry = ledger[key] ?? { nextAllowedAt: 0, receipts: [] };
+        const duplicate = entry.receipts.find((receipt) => receipt.incidentId === incidentId);
+        if (duplicate) return { receipt: duplicate, send: false };
+        const recordedAt = now();
+        if (entry.nextAllowedAt > recordedAt) return {
+          send: false,
+          receipt: {
+            status: "suppressed", burstIds: [], incidentId,
+            nextAllowedAt: entry.nextAllowedAt, recordedAt,
+            mode: from === TRIAL_ROUTE_KEY ? "trial" : "standard",
+            error: "Repeat SMS limited to one attempt every five minutes.",
+          } satisfies AutoReceipt,
+        };
+        const receipt: AutoReceipt = {
+          status: "unknown", burstIds: [], incidentId,
+          nextAllowedAt: recordedAt + SMS_REPEAT_MS, recordedAt,
+          mode: from === TRIAL_ROUTE_KEY ? "trial" : "standard",
+          error: "The provider outcome is not yet known. Do not assume delivery.",
+        };
+        entry.nextAllowedAt = receipt.nextAllowedAt;
+        entry.receipts = [...entry.receipts.slice(-99), receipt];
+        ledger[key] = entry;
+        await save(ledger);
+        return { receipt, send: true };
+      });
+      if (!reservation.send) return reservation.receipt;
+      const receipt = reservation.receipt;
+      try {
+        const result = await send(from, to, message, incidentId);
         receipt.status = result.status;
         if (result.messageId) receipt.messageId = result.messageId;
         if (result.error) receipt.error = result.error;

@@ -1,4 +1,5 @@
 import { MOVEMENT_RULE } from "./movement";
+import type { ClipLabelRun } from "./labels";
 
 export type ExpectedBehavior = "unlabeled" | "normal" | "gesture" | "unknown";
 export type EvaluationSplit = "tuning" | "held-out";
@@ -25,6 +26,8 @@ export type TestClip = {
   end: number;
   duration?: number;
   result?: ClipResult;
+  /** Optional, opt-in: the most recent AI label pass (sends frames to Gemini). Overwritten on rerun. */
+  labelRun?: ClipLabelRun;
 };
 
 export const EVALUATION_RULE = `${MOVEMENT_RULE}-sampled15fps`;

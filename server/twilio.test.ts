@@ -3,7 +3,7 @@ import test from "node:test";
 import { createTwilioClient, validPhone } from "./twilio";
 import { TRIAL_TEMPLATE } from "../src/alerts/sms";
 
-const credentials = () => ({ accountSid: `AC${"1".repeat(32)}`, authToken: "dummy-test-token" });
+const credentials = () => ({ accountSid: `AC${"1".repeat(32)}`, authToken: "dummy-test-token", trialFrom: "+12025550199" });
 const sid = `SM${"2".repeat(32)}`;
 function mockHttp(handler: (url: string, init: RequestInit) => Response | Promise<Response>): typeof fetch {
   return (async (url, init) => handler(String(url), init ?? {})) as typeof fetch;
@@ -24,10 +24,10 @@ test("Twilio POST uses form encoding and only the intended sender, recipient and
     assert.deepEqual([...fields.keys()].sort(), ["Body", "From", "To"]);
     assert.equal(fields.get("From"), "+12025550111");
     assert.equal(fields.get("To"), "+12025550123");
-    assert.equal(fields.get("Body"), "AI Guard: + & check entry");
+    assert.equal(fields.get("Body"), "First Guard: + & check entry");
     return json({ sid, status: "queued" }, 201);
   }));
-  assert.deepEqual(await client.send("+12025550111", "+12025550123", "AI Guard: + & check entry"), { status: "queued", messageId: sid });
+  assert.deepEqual(await client.send("+12025550111", "+12025550123", "First Guard: + & check entry"), { status: "queued", messageId: sid });
   assert.equal(calls, 1);
 });
 test("readiness lists only SMS-capable owned senders and makes no POST", async () => {
@@ -81,20 +81,29 @@ test("invalid configuration and input make no network request", async () => {
   assert.equal(validPhone("+12025550123"), true);
   assert.equal(validPhone("2025550123"), false);
 });
-test("trial sending uses only the fixed preset and recipient, without an owned From number", async () => {
+test("trial sending uses only the fixed preset, the configured trial sender, and the recipient", async () => {
   const methods: string[] = [];
   const client = createTwilioClient(credentials, mockHttp((url, init) => {
     methods.push(init.method ?? "GET");
     if (url.endsWith(`/${credentials().accountSid}.json`)) return json({ type: "Trial" });
     assert.match(url, /\/Messages\.json$/);
     const fields = new URLSearchParams(String(init.body));
-    assert.deepEqual([...fields.keys()].sort(), ["Body", "To"]);
+    assert.deepEqual([...fields.keys()].sort(), ["Body", "From", "To"]);
+    assert.equal(fields.get("From"), "+12025550199");
     assert.equal(fields.get("To"), "+12025550123");
     assert.equal(fields.get("Body"), TRIAL_TEMPLATE);
     return json({ sid, status: "queued" }, 201);
   }));
   assert.deepEqual(await client.sendTrial("+12025550123"), { status: "queued", messageId: sid });
   assert.deepEqual(methods, ["GET", "POST"]);
+});
+test("trial sending fails fast with no network request when no trial sender is configured", async () => {
+  let calls = 0;
+  const client = createTwilioClient(() => ({ accountSid: `AC${"1".repeat(32)}`, authToken: "dummy-test-token" }), mockHttp(() => { calls++; throw new Error("must not fetch"); }));
+  const result = await client.sendTrial("+12025550123");
+  assert.equal(result.status, "failed");
+  assert.match(result.error ?? "", /TWILIO_TRIAL_FROM_NUMBER/);
+  assert.equal(calls, 0);
 });
 test("upgraded or unrecognized accounts cannot send a trial template as literal text", async () => {
   for (const type of ["Full", "unknown"]) {

@@ -1,0 +1,8 @@
+.env
+.env.*
+!.env.example
+.local/
+ml/
+generated-artifacts/
+tests/
+*.log

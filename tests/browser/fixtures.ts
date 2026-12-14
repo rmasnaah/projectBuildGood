@@ -64,8 +64,9 @@ export async function history(page: Page): Promise<TestClip[]> {
   return page.evaluate((key) => JSON.parse(localStorage.getItem(key) || "[]"), HISTORY_KEY);
 }
 
+/** The local movement-rule consent only. The AI label pass below it has its own, separate checkbox. */
 export async function consent(page: Page) {
-  await page.getByRole("checkbox").check();
+  await page.getByRole("checkbox").first().check();
 }
 
 // Playwright's file payload helper does not preserve lastModified. Use a real

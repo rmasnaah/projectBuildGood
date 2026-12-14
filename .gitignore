@@ -6,3 +6,10 @@ dist/
 *.log
 .local/state/
 /generated-artifacts/
+ml/.venv/
+ml/*.pt
+ml/output/
+__pycache__/
+.vercel
+.env*
+.DS_Store

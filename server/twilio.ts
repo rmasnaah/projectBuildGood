@@ -1,4 +1,4 @@
-import { TRIAL_TEMPLATE } from "../src/alerts/sms";
+import { TRIAL_TEMPLATE } from "../src/alerts/sms.js";
 
 export type SmsSendResult = {
   status: "queued" | "failed" | "unknown";
@@ -6,7 +6,7 @@ export type SmsSendResult = {
   error?: string;
 };
 export type TwilioSender = { phoneNumber: string; friendlyName: string };
-type Credentials = { accountSid?: string; authToken?: string };
+type Credentials = { accountSid?: string; authToken?: string; trialFrom?: string };
 const PHONE = /^\+[1-9]\d{7,14}$/;
 export const validPhone = (value: unknown): value is string => typeof value === "string" && PHONE.test(value);
 
@@ -109,13 +109,20 @@ export function createTwilioClient(credentials: () => Credentials, http: typeof 
     },
     async sendTrial(to: string): Promise<SmsSendResult> {
       if (!/^\+1\d{10}$/.test(to)) return { status: "failed", error: "Trial SMS requires a verified US recipient in +1 international format." };
+      const { trialFrom } = credentials();
+      // Twilio assigns a trial account's sender per verified recipient, with no
+      // documented API to discover it -- it only appears in the Console's own
+      // "Try out SMS" page. Confirmed live: omitting From gets a 403 (error
+      // 572003, "the 'from' number isn't assigned to this verified messaging
+      // recipient"), so this must be copied in once from the Console.
+      if (!validPhone(trialFrom)) return { status: "failed", error: "Add TWILIO_TRIAL_FROM_NUMBER: the sender shown on Twilio's \"Try out SMS\" Console page (there is no API to look this up)." };
       try { await verifyTrialAccount(); }
       catch (error) {
         return { status: "failed", error: error instanceof Error ? error.message : "Could not verify trial eligibility. No message request was submitted." };
       }
-      // Twilio selects the trial sender. Never include a custom message, From,
-      // MessagingServiceSid, media or event details in this trial request.
-      return createMessage({ To: to, Body: TRIAL_TEMPLATE });
+      // Never include a custom message beyond this fixed preset -- Twilio trial
+      // accounts reject arbitrary custom body text.
+      return createMessage({ From: trialFrom, To: to, Body: TRIAL_TEMPLATE });
     },
   };
 }
@@ -123,4 +130,5 @@ export function createTwilioClient(credentials: () => Credentials, http: typeof 
 export const createEnvironmentTwilioClient = () => createTwilioClient(() => ({
   accountSid: process.env.TWILIO_ACCOUNT_SID?.trim(),
   authToken: process.env.TWILIO_AUTH_TOKEN?.trim(),
+  trialFrom: process.env.TWILIO_TRIAL_FROM_NUMBER?.trim(),
 }));

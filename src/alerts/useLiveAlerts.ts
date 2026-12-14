@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AUTO_ALERT_MESSAGE, BURST_WINDOW_MS, SMS_REPEAT_MS, createBurstTracker, type AutoReceipt, type AutoStatus, type BurstPair } from "./policy";
+import { AUTO_ALERT_MESSAGE, SMS_REPEAT_MS, createBurstTracker, type AutoReceipt, type AutoStatus } from "./policy";
 import { autoAlertApi, type SmsSetupInput } from "../api";
 
 export function useLiveAlerts(authenticated: boolean) {
@@ -7,10 +7,8 @@ export function useLiveAlerts(authenticated: boolean) {
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [sending, setSending] = useState(false);
-  const [firstAt, setFirstAt] = useState<number | null>(null);
   const [lastBurstAt, setLastBurstAt] = useState<number | null>(null);
   const [receipt, setReceipt] = useState<AutoReceipt | null>(null);
-  const [lastPair, setLastPair] = useState<BurstPair | null>(null);
   const [clock, setClock] = useState(Date.now);
   const statusRef = useRef(status);
   const tracker = useRef(createBurstTracker());
@@ -39,16 +37,11 @@ export function useLiveAlerts(authenticated: boolean) {
   }, []);
   useEffect(() => { if (authenticated) void refresh(); else { statusRef.current = { armed: false, nextAllowedAt: 0 }; setStatus(statusRef.current); } }, [authenticated, refresh]);
   useEffect(() => {
-    const timer = window.setInterval(() => {
-      const now = Date.now();
-      setClock(now);
-      const first = tracker.current.tick(now);
-      setFirstAt(first?.occurredAt ?? null);
-    }, 500);
+    const timer = window.setInterval(() => setClock(Date.now()), 500);
     return () => window.clearInterval(timer);
   }, []);
   const reset = useCallback(() => {
-    tracker.current = createBurstTracker(); setFirstAt(null); setLastBurstAt(null); setLastPair(null);
+    tracker.current = createBurstTracker(); setLastBurstAt(null);
   }, []);
   const configure = useCallback(async (input: SmsSetupInput | null) => {
     setBusy(true); setError("");
@@ -65,21 +58,19 @@ export function useLiveAlerts(authenticated: boolean) {
     const result = tracker.current.update(speed, now);
     if (!result) return null;
     setLastBurstAt(result.burst.occurredAt);
-    setFirstAt(result.pair ? null : result.burst.occurredAt);
-    if (result.pair) setLastPair(result.pair);
-    if (result.pair && statusRef.current.armed && authorized.current && !pending.current) {
+    if (statusRef.current.armed && authorized.current && !pending.current) {
       const incidentId = crypto.randomUUID();
-      const pair = result.pair;
+      const burst = result.burst;
       if (now < statusRef.current.nextAllowedAt) {
         setReceipt({
-          status: "suppressed", incidentId, burstIds: pair.map((b) => b.id), burstTimes: pair.map((b) => b.occurredAt),
+          status: "suppressed", incidentId, burstIds: [burst.id], burstTimes: [burst.occurredAt],
           nextAllowedAt: statusRef.current.nextAllowedAt, recordedAt: now,
           mode: statusRef.current.mode,
           error: "Repeat SMS limited to one attempt every five minutes.",
         });
       } else {
         pending.current = true; setSending(true); setError("");
-        void autoAlertApi.trigger({ incidentId, bursts: pair }).then((next) => {
+        void autoAlertApi.trigger({ incidentId, burst }).then((next) => {
           if (!mounted.current) return;
           setReceipt(next);
           setStatus((old) => ({ ...old, nextAllowedAt: next.nextAllowedAt, latest: next }));
@@ -89,7 +80,7 @@ export function useLiveAlerts(authenticated: boolean) {
           const message = err instanceof Error ? err.message : "Automatic SMS request failed.";
           setError(message);
           setReceipt({
-            status: "unknown", incidentId, burstIds: pair.map((b) => b.id), burstTimes: pair.map((b) => b.occurredAt),
+            status: "unknown", incidentId, burstIds: [burst.id], burstTimes: [burst.occurredAt],
             nextAllowedAt: Date.now() + SMS_REPEAT_MS, recordedAt: Date.now(), error: message, mode: statusRef.current.mode,
           });
           statusRef.current = { ...statusRef.current, nextAllowedAt: Date.now() + SMS_REPEAT_MS };
@@ -103,8 +94,7 @@ export function useLiveAlerts(authenticated: boolean) {
     return result.burst;
   }, []);
   return {
-    status, error, busy, sending, firstAt, lastBurstAt, lastPair, receipt, clock,
-    windowRemaining: firstAt === null ? 0 : Math.min(30, Math.max(0, Math.ceil((firstAt + BURST_WINDOW_MS - clock) / 1000))),
+    status, error, busy, sending, lastBurstAt, receipt, clock,
     cooldownRemaining: Math.min(300, Math.max(0, Math.ceil((status.nextAllowedAt - clock) / 1000))),
     message: AUTO_ALERT_MESSAGE, configure, refresh, reset, observe,
   };

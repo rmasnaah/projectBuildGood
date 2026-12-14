@@ -11,13 +11,17 @@
     "start": "NODE_ENV=production tsx server/index.ts"
   },
   "dependencies": {
+    "@ffmpeg/ffmpeg": "^0.12.15",
+    "@ffmpeg/util": "^0.12.2",
     "@mediapipe/tasks-vision": "0.10.35",
     "@replit/connectors-sdk": "latest",
+    "@vercel/blob": "^2.9.0",
     "@vitejs/plugin-react": "latest",
     "cookie-session": "latest",
     "express": "latest",
     "express-rate-limit": "latest",
     "lucide-react": "latest",
+    "qrcode": "^1.5.4",
     "react": "latest",
     "react-dom": "latest",
     "vite": "latest"
@@ -27,6 +31,7 @@
     "@types/cookie-session": "latest",
     "@types/express": "latest",
     "@types/node": "latest",
+    "@types/qrcode": "^1.5.6",
     "@types/react": "latest",
     "@types/react-dom": "latest",
     "tsx": "latest",

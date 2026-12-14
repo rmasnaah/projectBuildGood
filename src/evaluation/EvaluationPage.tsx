@@ -7,7 +7,107 @@ import {
   actionDelay, EVALUATION_RULE, outcome, summarize, validateWindow,
   type EvaluationSplit, type ExpectedBehavior, type TestClip,
 } from "./results";
+import { estimateClipCostUsd, LABEL_SETS, rankScores, SAMPLE_PRESETS, type LabelSetId, type SampleDensity } from "./labels";
+import type { DecodeStatus } from "./videoDecode";
 import "./evaluation.css";
+
+const LABEL_SET_OPTIONS: { value: LabelSetId; label: string }[] = [
+  { value: "activity", label: LABEL_SETS.activity.title },
+  { value: "intrusion", label: LABEL_SETS.intrusion.title },
+];
+const DENSITY_OPTIONS: { value: SampleDensity; label: string }[] = [
+  { value: "standard", label: SAMPLE_PRESETS.standard.title },
+  { value: "dense", label: SAMPLE_PRESETS.dense.title },
+];
+
+/** `phase` reflects ensureDecodable's pre-flight: most clips skip straight to "analyzing". */
+function phaseLabel(phase: DecodeStatus["phase"], fraction: number, analyzingVerb: string) {
+  const pct = Math.round(fraction * 100);
+  if (phase === "checking") return "Checking this video can be read in this browser…";
+  if (phase === "converting") return `Converting to a supported format (in-browser, nothing uploaded) · ${pct}%`;
+  return `${analyzingVerb} · ${pct}%`;
+}
+
+function LabelPassPanel({
+  clip, attached, busy, labelConsent, choice, onChoice, density, onDensity, motionPrefilter, onMotionPrefilter, onRun, onCancel,
+}: {
+  clip: TestClip; attached: boolean;
+  busy: { running: boolean; otherRunning: boolean; progress: number; phase: DecodeStatus["phase"] };
+  labelConsent: boolean; choice: LabelSetId; onChoice: (value: LabelSetId) => void;
+  density: SampleDensity; onDensity: (value: SampleDensity) => void;
+  motionPrefilter: boolean; onMotionPrefilter: (value: boolean) => void;
+  onRun: () => void; onCancel: () => void;
+}) {
+  const run = clip.labelRun;
+  const totalCost = run ? run.windows.reduce((sum, w) => sum + w.estCostUsd, 0) : 0;
+  const sentCount = run ? run.windows.filter((w) => w.status !== "skipped").length : 0;
+  const skippedCount = run ? run.windows.length - sentCount : 0;
+  const preview = clip.duration ? estimateClipCostUsd(clip.duration, density) : null;
+  return (
+    <div className="evaluation-labels">
+      <h4>AI label pass <span className="evaluation-labels-badge">sends frames to Gemini</span></h4>
+      <p className="evaluation-labels-hint">Optional. Samples this clip into short windows and asks Gemini to score each window against a label set, with a one-sentence description. Unlike the movement rule above, this uploads real JPEG frames and costs a small amount per run.</p>
+      <div className="evaluation-labels-controls">
+        <select aria-label="Label set" value={choice} disabled={busy.running || busy.otherRunning} onChange={(event) => onChoice(event.target.value as LabelSetId)}>
+          {LABEL_SET_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+        </select>
+        <select aria-label="Sampling density" value={density} disabled={busy.running || busy.otherRunning} onChange={(event) => onDensity(event.target.value as SampleDensity)}>
+          {DENSITY_OPTIONS.map((option) => <option key={option.value} value={option.value}>{option.label}</option>)}
+        </select>
+        <label className="evaluation-labels-checkbox">
+          <input type="checkbox" checked={motionPrefilter} disabled={busy.running || busy.otherRunning} onChange={(event) => onMotionPrefilter(event.target.checked)} />
+          Skip static windows
+        </label>
+        {busy.running ? (
+          <button className="btn btn-danger btn-small" type="button" onClick={onCancel}><Square size={13} /> Cancel</button>
+        ) : (
+          <button className="btn btn-light btn-small" type="button" disabled={!labelConsent || !attached || busy.otherRunning} onClick={onRun}>
+            <Play size={13} /> {run ? "Run again" : "Run AI label pass"}
+          </button>
+        )}
+      </div>
+      <p className="evaluation-labels-hint">{SAMPLE_PRESETS[density].description}{preview !== null ? ` Est. for this clip: $${preview.toFixed(4)}${motionPrefilter ? " (likely less — static windows are skipped for free)" : ""}.` : ""}</p>
+      {motionPrefilter && <p className="evaluation-labels-hint">Skips a window entirely (no Gemini call, no cost) when its own sampled frames show essentially no local pixel change — a free, local check, run before anything is sent. A real but very subtle action in an otherwise still window could in principle be missed; rerun with this off if a clip's result looks suspiciously quiet.</p>}
+      {busy.running && <>
+        <p className="evaluation-candidate-note">{phaseLabel(busy.phase, busy.progress, "Running AI label pass")}</p>
+        <div className="evaluation-progress" role="progressbar" aria-label={`AI label pass on ${clip.name}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(busy.progress * 100)}><span style={{ width: `${Math.max(0, Math.min(100, busy.progress * 100))}%` }} /></div>
+      </>}
+      {run && (
+        <div className="evaluation-label-windows">
+          <p className="evaluation-candidate-note">{LABEL_SETS[run.labelSet].title} · {SAMPLE_PRESETS[run.density].title} · {run.windows.length} window{run.windows.length === 1 ? "" : "s"}{skippedCount > 0 ? ` (${sentCount} sent, ${skippedCount} skipped · no motion)` : ""} · est. total ${totalCost.toFixed(6)} · last run {new Date(run.analyzedAt).toLocaleString()}</p>
+          {run.windows.map((w, index) => {
+            if (w.status === "skipped") {
+              return <div key={index} className="evaluation-label-window skipped"><div className="evaluation-label-window-head"><span className="mono">{w.start.toFixed(1)}–{w.end.toFixed(1)}s</span><span>Skipped · no local motion (score {w.motionScore?.toFixed(2)}) · $0</span></div></div>;
+            }
+            if (w.status !== "ok") {
+              return <div key={index} className="evaluation-label-window error"><div className="evaluation-label-window-head"><span className="mono">{w.start.toFixed(1)}–{w.end.toFixed(1)}s</span><span>{w.status === "timeout" ? "Timed out" : "Failed"}</span></div><p>{w.error}</p></div>;
+            }
+            const ranked = rankScores(run.labelSet, w.scores);
+            const top = ranked[0];
+            return (
+              <div key={index} className="evaluation-label-window">
+                <div className="evaluation-label-window-head">
+                  <span className="mono">{w.start.toFixed(1)}–{w.end.toFixed(1)}s</span>
+                  <span className="mono">{w.frames} frames · ${w.estCostUsd.toFixed(6)} · {(w.elapsedMs / 1000).toFixed(1)}s{w.motionScore !== undefined ? ` · motion ${w.motionScore.toFixed(2)}` : ""}</span>
+                </div>
+                <p className="evaluation-label-description">{w.description}</p>
+                <div className="evaluation-label-bars">
+                  {ranked.map((entry) => (
+                    <div key={entry.key} className={`evaluation-label-bar${entry.key === top.key ? (top.alert ? " alert" : " top") : ""}`}>
+                      <span className="evaluation-label-bar-track"><span style={{ width: `${Math.max(entry.score * 100, entry.score > 0 ? 2 : 0)}%` }} /></span>
+                      <span className="evaluation-label-bar-pct mono">{(entry.score * 100).toFixed(1)}%</span>
+                      <span className="evaluation-label-bar-title">{entry.title}</span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+    </div>
+  );
+}
 
 const EXPECTED_OPTIONS: { value: ExpectedBehavior; label: string }[] = [
   { value: "unlabeled", label: "Unlabeled" },
@@ -74,10 +174,15 @@ function SplitMetrics({ split, clips }: { split: EvaluationSplit; clips: TestCli
 
 export default function EvaluationPage() {
   const {
-    clips, activeId, progress, error, storageError, attach, update, remove, run,
+    clips, activeId, progress, phase, error, storageError, attach, update, remove, run,
     exportResults, cancel, isAttached, getFile,
+    labelActiveId, labelProgress, labelPhase, labelError, runLabels, cancelLabels,
   } = useEvaluation();
   const [consented, setConsented] = useState(false);
+  const [labelConsent, setLabelConsent] = useState(false);
+  const [labelChoice, setLabelChoice] = useState<Record<string, LabelSetId>>({});
+  const [densityChoice, setDensityChoice] = useState<Record<string, SampleDensity>>({});
+  const [motionPrefilterChoice, setMotionPrefilterChoice] = useState<Record<string, boolean>>({});
   const [preview, setPreview] = useState<{ id: string; url: string } | null>(null);
   const fileInput = useRef<HTMLInputElement>(null);
 
@@ -120,6 +225,10 @@ export default function EvaluationPage() {
             <input type="checkbox" checked={consented} onChange={(event) => setConsented(event.target.checked)} />
             <span><strong>I approve local analysis of these safe, staged recordings with consenting participants.</strong> Do not select footage of an active incident or use this test as an emergency response.</span>
           </label>
+          <label className="evaluation-consent">
+            <input type="checkbox" checked={labelConsent} onChange={(event) => setLabelConsent(event.target.checked)} />
+            <span><strong>I also approve sending frames from these recordings to the Gemini API for the optional AI label pass below.</strong> Unlike the movement rule, this leaves the browser and costs a small amount per run.</span>
+          </label>
         </div>
         <div className="evaluation-top-actions">
           <button className="btn btn-quiet" type="button" onClick={exportResults} disabled={clips.length === 0} aria-label="Export evaluation results as JSON">
@@ -132,7 +241,6 @@ export default function EvaluationPage() {
             ref={fileInput}
             className="evaluation-upload"
             type="file"
-            accept="video/*,.mp4,.webm,.mov,.m4v"
             multiple
             disabled={!consented}
             aria-label="Select one or more local videos"
@@ -157,11 +265,12 @@ export default function EvaluationPage() {
 
       <div className="evaluation-safety" role="note">
         <ShieldCheck size={16} aria-hidden="true" />
-        <div><strong>Private evaluation, with important limits.</strong> No video upload, SMS, or live event is created here. The first model load downloads model and WASM files, but sends no video frames. Offline 15 fps sampling and live video share the speed rule, but brief motion, pose noise, decoding, and dropped frames can still differ. This does <strong>not</strong> establish live alarm accuracy. Coverage is the fraction of sampled frames where all eight points have visibility ≥ 0.5; below 80% is marked unknown. Coverage is diagnostic only and does not gate live flags. Older rule results are retained but excluded from current metrics; rerun them to compare. Use staged recordings only; each video must be no longer than 3 minutes and at most 150 MB.</div>
+        <div><strong>Private evaluation, with important limits.</strong> No video upload, SMS, or live event is created here, except the separately-consented AI label pass below, which does upload JPEG frames to Gemini when you run it. The first model load downloads model and WASM files, but sends no video frames. If this browser can't decode a video (some phone-exported HEVC files, for example — this used to fail silently as "0 detections, nothing seen" instead of reporting the real problem), it is automatically converted to a supported format in-browser first; the original file still never leaves it. Offline 15 fps sampling and live video share the speed rule, but brief motion, pose noise, decoding, and dropped frames can still differ. This does <strong>not</strong> establish live alarm accuracy. Coverage is the fraction of sampled frames where all eight points have visibility ≥ 0.5; below 80% is marked unknown. Coverage is diagnostic only and does not gate live flags. Older rule results are retained but excluded from current metrics; rerun them to compare. Use staged recordings only; each video must be no longer than 3 minutes and at most 150 MB.</div>
       </div>
 
       {storageError && <div className="notice error" role="alert"><strong>Local storage issue.</strong> {storageError}</div>}
       {error && <div className="notice error" role="alert"><strong>Evaluation notice.</strong> {error}</div>}
+      {labelError && <div className="notice error" role="alert"><strong>AI label pass notice.</strong> {labelError}</div>}
 
       <div className="evaluation-metrics">
         <SplitMetrics split="tuning" clips={clips} />
@@ -186,7 +295,9 @@ export default function EvaluationPage() {
             const status = outcome(clip);
             const attached = isAttached(clip.id);
             const running = activeId === clip.id;
-            const anotherRunning = activeId !== null && !running;
+            const labelRunning = labelActiveId === clip.id;
+            const anotherRunning = (activeId !== null && !running) || labelActiveId !== null;
+            const anotherLabelRunning = (labelActiveId !== null && !labelRunning) || activeId !== null;
             const windowError = validateWindow(clip);
             const delay = actionDelay(clip);
             return (
@@ -204,7 +315,7 @@ export default function EvaluationPage() {
                     {attached && <button className="btn btn-quiet btn-small" type="button" onClick={() => togglePreview(clip)} disabled={anotherRunning} aria-expanded={preview?.id === clip.id}>
                       {preview?.id === clip.id ? <X /> : <Play />} {preview?.id === clip.id ? "Close preview" : "Open local preview"}
                     </button>}
-                    <button className="evaluation-icon-button remove" type="button" onClick={() => deleteClip(clip)} disabled={activeId !== null} aria-label={`Remove ${clip.name}`}>
+                    <button className="evaluation-icon-button remove" type="button" onClick={() => deleteClip(clip)} disabled={activeId !== null || labelActiveId !== null} aria-label={`Remove ${clip.name}`}>
                       <Trash2 />
                     </button>
                   </div>
@@ -284,9 +395,24 @@ export default function EvaluationPage() {
                   </div>
                 </div>
 
+                <LabelPassPanel
+                  clip={clip}
+                  attached={attached}
+                  busy={{ running: labelRunning, otherRunning: anotherLabelRunning, progress: labelProgress, phase: labelPhase }}
+                  labelConsent={labelConsent}
+                  choice={labelChoice[clip.id] ?? "activity"}
+                  onChoice={(value) => setLabelChoice((current) => ({ ...current, [clip.id]: value }))}
+                  density={densityChoice[clip.id] ?? "standard"}
+                  onDensity={(value) => setDensityChoice((current) => ({ ...current, [clip.id]: value }))}
+                  motionPrefilter={motionPrefilterChoice[clip.id] ?? false}
+                  onMotionPrefilter={(value) => setMotionPrefilterChoice((current) => ({ ...current, [clip.id]: value }))}
+                  onRun={() => void runLabels(clip, labelChoice[clip.id] ?? "activity", densityChoice[clip.id] ?? "standard", motionPrefilterChoice[clip.id] ?? false)}
+                  onCancel={cancelLabels}
+                />
+
                 {running && <div className="evaluation-progress" role="progressbar" aria-label={`Analyzing ${clip.name}`} aria-valuemin={0} aria-valuemax={100} aria-valuenow={Math.round(progress * 100)}><span style={{ width: `${Math.max(0, Math.min(100, progress * 100))}%` }} /></div>}
                 <div className="evaluation-run-row">
-                  <span className="evaluation-run-hint">{running ? `Analyzing locally · ${Math.round(progress * 100)}%` : result ? `Last run ${new Date(result.analyzedAt).toLocaleString()}` : attached ? "No result yet. This video will be sampled locally." : "Select Add videos and choose the same file to reattach."}</span>
+                  <span className="evaluation-run-hint">{running ? phaseLabel(phase, progress, "Analyzing locally") : result ? `Last run ${new Date(result.analyzedAt).toLocaleString()}` : attached ? "No result yet. This video will be sampled locally." : "Select Add videos and choose the same file to reattach."}</span>
                   <div className="evaluation-run-buttons">
                     {running ? (
                       <button className="btn btn-danger" type="button" onClick={cancel}><Square /> Cancel run</button>

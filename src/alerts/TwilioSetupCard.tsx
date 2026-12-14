@@ -85,7 +85,7 @@ export default function TwilioSetupCard({
 
       <form onSubmit={submit} noValidate>
         <fieldset disabled={setup.loading} style={{ border: 0, padding: 0, margin: 0, minWidth: 0 }}>
-          <legend className="form-field" style={{ fontSize: 10, fontWeight: 800, color: "#566561" }}>SMS route</legend>
+          <legend className="form-field" style={{ fontSize: 10, fontWeight: 800, color: "var(--muted)" }}>SMS route</legend>
           <div className="toolbar" role="radiogroup" aria-label="SMS route mode">
             <label className="checkline" style={{ marginTop: 0 }}>
               <input
@@ -114,9 +114,9 @@ export default function TwilioSetupCard({
               <strong>Trial-only fixed preset: <code>{TRIAL_TEMPLATE}</code></strong>
               <p>Twilio automatically supplies the trial sender. You do not need to own or select a From number.</p>
               <p>{TRIAL_MESSAGE_PREVIEW}</p>
-              <p>AI Guard cannot add its custom security warning or event details to this preset. Trial sends consume the account’s trial allowance. Twilio’s trial is limited to at most 5 verified US recipients and a 30-day trial period; this is not production security monitoring.</p>
+              <p>First Guard cannot add its custom security warning or event details to this preset. Trial sends consume the account’s trial allowance. Twilio’s trial is limited to at most 5 verified US recipients and a 30-day trial period; this is not production security monitoring.</p>
               <p>
-                Twilio enforces recipient eligibility when sending; AI Guard does not verify the recipient.
+                Twilio enforces recipient eligibility when sending; First Guard does not verify the recipient.
                 {" "}<a href="https://www.twilio.com/docs/usage/trials/try-out-sms" target="_blank" rel="noreferrer">Twilio trial SMS guide</a>
                 {" · "}<a href="https://console.twilio.com/" target="_blank" rel="noreferrer">Open Twilio Console</a>
               </p>

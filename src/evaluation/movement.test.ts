@@ -1,13 +1,18 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  canFlag, createMovementDetector, jointPositions, MAX_SAMPLE_GAP_MS,
-  MOVEMENT_RULE, MOVEMENT_THRESHOLD, movementScore,
+  canFlag, classifyMovementRegion, createMovementDetector, createRegionTracker, jointPositions, MAX_SAMPLE_GAP_MS,
+  MOVEMENT_RULE, MOVEMENT_THRESHOLD, movementScore, regionPositions,
 } from "./movement";
 import { EVALUATION_RULE } from "./results";
 
 const pose = (x: number, y = 0) => Array.from({ length: 8 }, () => [x, y]);
 const rates = [5, 10, 15, 24, 30, 60, 120];
+
+/** 33 landmarks, all stationary at the origin unless overridden. */
+function landmarks(overrides: Record<number, { x: number; y: number; visibility?: number }> = {}) {
+  return Array.from({ length: 33 }, (_, i) => overrides[i] ?? { x: 0, y: 0, visibility: 1 });
+}
 
 test("constant synthetic trajectories have equal speed, score, and flag decisions at 5–120 fps", () => {
   for (const speed of [0, 0.3, 1, 1.1, 2]) {
@@ -141,4 +146,32 @@ test("v2 version and score retain explicit reference to the new speed semantics"
   assert.match(MOVEMENT_RULE, /speed.*v2$/);
   assert.equal(EVALUATION_RULE, `${MOVEMENT_RULE}-sampled15fps`);
   assert.ok(Math.abs(movementScore(1.05) - 0.07 * 5.2) < 1e-10);
+});
+
+test("classifyMovementRegion picks the dominant region, falls back to whole-body when close, and ignores slow or unknown regions", () => {
+  assert.equal(classifyMovementRegion({ arms: null, legs: null, torso: null }), null);
+  assert.equal(classifyMovementRegion({ arms: 0.1, legs: 0.2, torso: null }), null, "below the activity floor");
+  assert.equal(classifyMovementRegion({ arms: 1, legs: null, torso: null }), "arms");
+  assert.equal(classifyMovementRegion({ arms: null, legs: 2, torso: 0.4 }), "legs");
+  assert.equal(classifyMovementRegion({ arms: 1, legs: 1.1, torso: 0 }), "whole-body", "top two within 75%");
+  assert.equal(classifyMovementRegion({ arms: 1, legs: 0.5, torso: 0 }), "arms", "top two far enough apart");
+});
+
+test("regionPositions excludes landmarks that are missing, non-finite, or below the visibility floor", () => {
+  const ok = landmarks({ 25: { x: 0.1, y: 0.2, visibility: 1 }, 26: { x: 0.3, y: 0.4, visibility: 1 } });
+  assert.deepEqual(regionPositions(ok, [25, 26]), [[0.1, 0.2], [0.3, 0.4]]);
+  const occluded = landmarks({ 25: { x: 0.1, y: 0.2, visibility: 0.1 } });
+  assert.equal(regionPositions(occluded, [25, 26]), null);
+  const nonFinite = landmarks({ 25: { x: NaN, y: 0.2, visibility: 1 } });
+  assert.equal(regionPositions(nonFinite, [25, 26]), null);
+  assert.equal(regionPositions(landmarks().slice(0, 20), [25, 26]), null, "too few landmarks");
+});
+
+test("createRegionTracker labels a leg-only burst as legs, resets on gaps, and ignores tracking loss", () => {
+  const tracker = createRegionTracker();
+  assert.equal(tracker.update(landmarks(), 0), null);
+  const kicking = landmarks({ 27: { x: 0.5, y: 0, visibility: 1 }, 28: { x: 0.5, y: 0, visibility: 1 } });
+  assert.equal(tracker.update(kicking, 100), "legs");
+  assert.equal(tracker.update(null, 200), null, "tracking loss returns null and resets the baseline");
+  assert.equal(tracker.update(kicking, 200 + MAX_SAMPLE_GAP_MS + 1), null, "first sample after a gap has no prior baseline");
 });
