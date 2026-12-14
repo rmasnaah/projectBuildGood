@@ -82,7 +82,7 @@ export default function GestoPage() {
           <p className="lede">Pick the LaunchGood campaign this event's gesture kiosk is for. Its title and progress show on the kiosk screen.</p>
         </div>
         <div className="toolbar" style={{ gap: 8 }}>
-          <a className="btn btn-light" href="/gesto/register" target="_blank" rel="noreferrer">Sign-up link</a>
+          <a className="btn btn-light" href="/gesto/register" target="_blank" rel="noreferrer">Create QR Code</a>
           <a className="btn btn-light" href="/gesto/kiosk" target="_blank" rel="noreferrer">Open kiosk</a>
           <a className="btn btn-light" href="/gesto/donors">QR Code</a>
           <button className="btn btn-quiet" onClick={() => void gesto.refresh()} disabled={gesto.loading}>
